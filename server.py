@@ -38,7 +38,6 @@ import urllib.request
 import webbrowser
 from collections import Counter, defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 # 启动脚本使用 -I。只在导入本项目的相邻模块时加入脚本目录。
@@ -46,7 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import platform_bridge
     from storage import Store, restrict_mode
-    import weixin_drafts
+    from platform_accounts import PlatformAccounts
 finally:
     sys.path.pop(0)
 
@@ -218,7 +217,7 @@ def run_cli(args, timeout):
         d = {"ok": False, "error": {"code": "NO_JSON", "message": tail or "命令没有输出"}}
     d["_secs"] = round(time.time() - t0, 1)
     err = d.get("error") or {}
-    if board_profile():
+    if platforms.preferred_profile():
         return d  # An optional transcript command cannot change the browser session's login state.
     if str(err.get("code") or "") == "AUTH_REQUIRED":
         STATE["auth_needed"] = True
@@ -282,6 +281,7 @@ def first_url(o):
 
 # ---------------------------------------------------------------- DB
 db = Store()
+platforms = PlatformAccounts(db, lambda: DATA_DIR, lambda: DEMO)
 
 
 def db_init():
@@ -387,13 +387,9 @@ _official_missing = {}
 _browser_account = {}
 
 
-def board_profile():
-    return db.get("opencli:last_profile") if db.ready and not DEMO else None
-
-
 def monitor_cli(args, user=False):
     key = tuple(args[:2])
-    if board_profile():
+    if platforms.preferred_profile():
         return {"ok": False, "error": {"message": "此操作由 OpenCLI 浏览器接入处理。"}}
     if key in _official_missing:
         return _official_missing[key]
@@ -404,11 +400,11 @@ def monitor_cli(args, user=False):
 
 
 def missing_monitor_command(args):
-    return bool(board_profile()) or tuple(args) in _official_missing
+    return bool(platforms.preferred_profile()) or tuple(args) in _official_missing
 
 
 def browser_read(command_args, *, local_metrics=False, write=False):
-    profile = db.get("opencli:last_profile")
+    profile = platforms.preferred_profile()
     if not profile:
         entries = platform_bridge.profiles()["profiles"]
         preferred = next((entry for entry in entries if entry["default"]), None)
@@ -432,7 +428,7 @@ def metric_count(value):
 
 
 def browser_profile():
-    current = db.get("opencli:last_profile")
+    current = platforms.preferred_profile()
     if _browser_account.get("preferred") == current and time.monotonic() - _browser_account.get("ts", -60) < 40:
         return _browser_account["data"]
     rows = browser_read(["tzfilm-douyin", "profile"], local_metrics=True)
@@ -447,7 +443,7 @@ def browser_profile():
 
 
 def task_auth():
-    if board_profile():
+    if platforms.preferred_profile():
         try:
             browser_profile()
         except platform_bridge.BridgeError as exc:
@@ -507,9 +503,9 @@ def task_followers():
 
 
 def task_works():
-    profile = board_profile()
+    profile = platforms.preferred_profile()
     if profile:
-        result = api_opencli({"profile": profile, "platform": "douyin"})
+        result = platforms.read({"profile": profile, "platform": "douyin"})
         return (False, result[1]["message"]) if isinstance(result, tuple) else (True, "")
     records, cursor = {}, None
     while True:
@@ -750,7 +746,7 @@ def poller():
     log("后台刷新已启动")
     while True:
         try:
-            if not board_profile() and time.time() - SYS["cli_checked"] > 6 * 3600:
+            if not platforms.preferred_profile() and time.time() - SYS["cli_checked"] > 6 * 3600:
                 load_cli_version()
             pulse_daily()
             for name in TASK_ORDER:
@@ -935,7 +931,7 @@ def sys_info():
     hist = [dict(r) for r in db.query(f"""SELECT day, SUM(n) AS n, SUM(fail) AS fail FROM cli_calls WHERE cmd NOT IN ({marks})
                                   GROUP BY day ORDER BY day DESC LIMIT 7""", LOCAL_CMDS)]
     errs = [dict(r) for r in db.query("SELECT ts, src, msg, n FROM errors ORDER BY ts DESC, id DESC LIMIT 8")]
-    return {"provider": "opencli" if board_profile() else "official",
+    return {"provider": "opencli" if platforms.preferred_profile() else "official",
             "cli_version": SYS["cli_version"], "started": STARTED, "calls_today": sum(c["n"] for c in calls),
             "fails_today": sum(c["fail"] for c in calls), "calls": calls[:8], "history": hist, "errors": errs}
 
@@ -952,8 +948,8 @@ def api_state(_qs):
     before = [c for t, c in rows if t < midnight]
     today0 = before[-1] if before else next((c for t, c in rows[:-1] if t >= midnight), None)
     data, recent = analyze(), set(recent_items())
-    profile = db.get("opencli:last_profile") if not DEMO else None
-    archive = (db.get(f"opencli:{profile}:douyin") or {}).get("items", []) if profile else []
+    profile = platforms.preferred_profile()
+    archive = (platforms.browser_snapshot(profile, "douyin") or {}).get("items", [])
     metrics = {r["aweme_id"]: r for r in archive if r.get("aweme_id")}
     works = []
     for w in db.query("SELECT * FROM works ORDER BY ord ASC, created DESC"):
@@ -2171,7 +2167,7 @@ def api_setup(_qs):
     global CLI
     if DEMO:
         return demo_setup()
-    if board_profile():
+    if platforms.preferred_profile():
         auth = db.get("auth") or {}
         return {"provider": "opencli", "done": True, "steps": {"cli": True,
                 "login": auth.get("provider") == "opencli" and auth.get("logged_in") is True,
@@ -2661,8 +2657,8 @@ def an_params(kind, b):
         return {"vids": vids}, None
     if kind == "mine":
         if p.get("platform") == "xiaohongshu":
-            profile = db.get("opencli:last_profile")
-            if not profile or not xhs_catalog(profile):
+            profile = platforms.preferred_profile()
+            if not profile or not platforms.xhs_catalog(profile):
                 return None, "请先读取小红书笔记。"
             return {"platform": "xiaohongshu", "profile": profile, "local_only": p.get("local_only") is True}, None
         return {}, None
@@ -2818,7 +2814,7 @@ def api_an_reports(qs):
     rows = db.query("SELECT * FROM an_reports WHERE kind=? ORDER BY ts DESC, id DESC LIMIT 40", (kind,)) if kind in AN_KINDS else \
         db.query("SELECT * FROM an_reports ORDER BY ts DESC, id DESC LIMIT 40")
     if kind == "mine":
-        scope = "小红书:" + str(db.get("opencli:last_profile")) if qs.get("platform") == "xiaohongshu" else "账号"
+        scope = "小红书:" + str(platforms.preferred_profile()) if qs.get("platform") == "xiaohongshu" else "账号"
         rows = db.query("SELECT * FROM an_reports WHERE kind=? AND key=? ORDER BY ts DESC, id DESC LIMIT 40", (kind, scope))
     return {"reports": [report_head(r) for r in rows]}
 
@@ -3457,8 +3453,8 @@ MINE_SYSTEM = AI_GUARD + """
 def xhs_audience(profile):
     works, groups, own = [], {}, []
     people = {}
-    for w in xhs_catalog(profile):
-        snap = xhs_snapshot(profile, w["id"])
+    for w in platforms.xhs_catalog(profile):
+        snap = platforms.xhs_snapshot(profile, w["id"])
         if not snap.get("synced_at"):
             continue
         iid = w["id"]
@@ -4474,220 +4470,6 @@ def demo_cleanup():
     shutil.rmtree(path, ignore_errors=True)
 
 
-PLATFORM_SNAPSHOTS = ("douyin", "xiaohongshu")
-XHS_SYNC_LOCK = threading.Lock()
-XHS_REPLY_LOCK = threading.Lock()
-
-
-def xhs_catalog(profile):
-    return (db.get(f"opencli:{profile}:xiaohongshu") or {}).get("items", [])
-
-
-def xhs_snapshot(profile, iid):
-    return db.get(f"xhs:comments:{profile}:{iid}") or {}
-
-
-def xhs_command(profile, action, iid, *extra):
-    rows = platform_bridge.command([*platform_bridge.profile_args(profile), "tzfilm-xiaohongshu", action,
-                                    "--id", iid, *extra, "-f", "json"], timeout=90,
-                                   platform="xiaohongshu", write=action == "reply")
-    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
-        raise platform_bridge.BridgeError(502, "小红书返回的数据无法核对。")
-    return rows[0]
-
-
-def xhs_sync(profile):
-    state_key = f"xhs:sync:{profile}"
-    state = {"done": 0, "errors": {}, "started": int(time.time())}
-    try:
-        key = f"opencli:{profile}:xiaohongshu"
-        archive = db.get(key) or {}
-        if not archive or time.time() - archive.get("synced_at", 0) > 300:
-            try:
-                archive = platform_bridge.read_items({"profile": profile, "platform": "xiaohongshu"})
-                db.set(key, {**archive, "synced_at": int(time.time())})
-            except platform_bridge.BridgeError:
-                if not archive:
-                    raise
-                state["catalog_cached"] = True
-        works = archive["items"]
-        state["total"] = len(works)
-        db.set(state_key, state)
-        # Zero comes from the creator's own note counters. Open each nonzero discussion to its end.
-        pending = []
-        for w in works:
-            if str(w.get("comments")) == "0" and not state.get("catalog_cached"):
-                db.set(f"xhs:comments:{profile}:{w['id']}", {"rows": [], "total": 0, "synced_at": int(time.time())})
-                state["done"] += 1
-            else:
-                pending.append(w["id"])
-        db.set(state_key, state)
-        for start in range(0, len(pending), 5):
-            ids = pending[start:start + 5]
-            args = [*platform_bridge.profile_args(profile), "tzfilm-xiaohongshu", "comments-group",
-                    "--ids", ",".join(ids), "-f", "json"]
-            batch = platform_bridge.command(args, timeout=260, platform="xiaohongshu")
-            if not isinstance(batch, list):
-                raise ValueError("小红书返回的评论格式有误。")
-            by_id = {d.get("id"): d for d in batch if isinstance(d, dict)}
-            for iid in ids:
-                data = by_id.get(iid, {})
-                if data.get("error") or not isinstance(data.get("rows"), list):
-                    state["errors"][iid] = data.get("error") or "这篇笔记未完成。"
-                    continue
-                db.set(f"xhs:comments:{profile}:{iid}", {**data, "synced_at": int(time.time())})
-                state["done"] += 1
-            db.set(state_key, state)
-            if any("要求验证" in msg for msg in state["errors"].values()):
-                break
-    except Exception as exc:
-        state["error"] = str(exc)[:180]
-    finally:
-        state["finished"] = int(time.time())
-        db.set(state_key, state)
-        XHS_SYNC_LOCK.release()
-
-
-def api_xhs_sync(_body):
-    profile = db.get("opencli:last_profile")
-    if DEMO or not profile:
-        return 409, {"message": "请先在平台接入中选好已登录的浏览器。"}
-    if XHS_SYNC_LOCK.acquire(blocking=False):
-        db.set(f"xhs:sync:{profile}", {"done": 0, "started": int(time.time())})
-        threading.Thread(target=xhs_sync, args=(profile,), daemon=True).start()
-    return {"running": True}
-
-
-def api_xhs_comments(qs):
-    if DEMO:
-        return 409, {"message": "请在正式工作台里读取小红书笔记。"}
-    profile = db.get("opencli:last_profile")
-    iid = qs.get("item")
-    notes, selected = [], {}
-    for w in xhs_catalog(profile):
-        data = xhs_snapshot(profile, w["id"])
-        notes.append({"id": w["id"], "title": w["title"], "count": w.get("comments"),
-                      "synced_at": data.get("synced_at"), "stored": len(data.get("rows", []))})
-        if iid == w["id"]:
-            selected = {"rows": [{k: v for k, v in row.items() if k != "uid"} for row in data.get("rows", [])],
-                        "total": data.get("total")}
-    if iid and not selected:
-        return 404, {"message": "当前账号没有这条笔记。"}
-    return {"notes": notes, **selected, "sync": db.get(f"xhs:sync:{profile}") or {}, "running": XHS_SYNC_LOCK.locked()}
-
-
-def api_xhs_reply(b):
-    profile = db.get("opencli:last_profile")
-    iid, cid, text = b.get("item"), b.get("cid"), b.get("text")
-    check = b.get("check") is True
-    if DEMO or (not check and b.get("confirmed") is not True):
-        return 400, {"message": "请先核对收件人并确认回复。"}
-    if (not isinstance(text, str) or not 1 <= len(text.strip()) <= 300 or "\x00" in text
-            or not any(w["id"] == iid for w in xhs_catalog(profile))):
-        return 400, {"message": "请核对笔记和回复内容。"}
-    text = text.strip()
-    rows = xhs_snapshot(profile, iid).get("rows", [])
-    if not any(r["cid"] == cid and not r["is_me"] for r in rows):
-        return 404, {"message": "没有找到可回复的原评论。"}
-    with XHS_REPLY_LOCK:
-        import hashlib
-        key = f"xhs:reply:{profile}:{iid}:{cid}:" + hashlib.sha256(text.encode()).hexdigest()
-        previous = db.get(key)
-        if not check and previous and time.time() - previous["ts"] < 86400:
-            return 409, {"message": "这条回复已提交过，请先在小红书核对。"}
-        if not check:
-            db.set(key, {"status": "unknown", "ts": int(time.time())})
-        try:
-            result = xhs_command(profile, "reply-check" if check else "reply", iid, "--cid", cid, "--text=" + text)
-        except platform_bridge.BridgeError as error:
-            return error.status, error.payload()
-        if check and result.get("status") == "ready":
-            return {"status": "ready", "message": "已核对收件人、填入文字并取消。"}
-        if not check and result.get("status") == "submitted":
-            db.set(key, {"status": "submitted", "ts": int(time.time())})
-            return {"status": "submitted", "message": "小红书已确认发送。同步评论后可以查看最新回复。"}
-        return 502, {"message": "未拿到平台回执，请先到小红书核对。"}
-
-
-
-def cache_weixin_drafts(appid, result):
-    snapshot = {**result, "synced_at": int(time.time())}
-    if "overview" in result:
-        snapshot["overview_at"] = snapshot["synced_at"]
-    else:
-        previous = db.get(f"opencli:weixin:{appid}") or {}
-        snapshot.update({k: previous[k] for k in ("overview", "overview_at") if k in previous})
-    db.set(f"opencli:weixin:{appid}", snapshot)
-    return snapshot
-
-
-def api_opencli(qs):
-    if DEMO:
-        return 409, {"message": "请在正式工作台里连接账号。"}
-    try:
-        platform = qs.get("platform")
-        if platform == "weixin":
-            credentials = weixin_drafts.connection(Path(DATA_DIR) / "weixin-connection.dpapi")
-            draft = weixin_drafts.read_drafts(*credentials)
-            if qs.get("overview") == "1":
-                draft["overview"] = weixin_drafts.account_overview(*credentials)
-            return cache_weixin_drafts(credentials[0], draft)
-        result = platform_bridge.read_items(qs)
-        profile = qs.get("profile")
-        if platform in PLATFORM_SNAPSHOTS and profile:
-            result = {**result, "synced_at": int(time.time())}
-            if platform == "douyin":
-                # The creator catalogue includes some works outside the official
-                # published list. Link only a catalogue that overlaps this account.
-                items = result["items"]
-                own_ids = {r["item_id"] for r in db.query("SELECT item_id FROM works WHERE ord<999")}
-                if own_ids and not any(row["aweme_id"] in own_ids for row in items):
-                    return 409, {"message": "当前浏览器的作品目录与本机账号不匹配，保留上次同步的数据。"}
-                ordered = sorted(items, key=lambda row: row.get("published_at") or int(row["aweme_id"]) >> 32, reverse=True)
-                with db.transaction():
-                    # Keep historical comments, but rank the current catalogue first.
-                    db.execute("UPDATE works SET ord=?", (max(999, len(ordered)),))
-                    db.executemany("""INSERT INTO works(item_id,created,ord,source_title,total) VALUES(?,?,?,?,?)
-                                     ON CONFLICT(item_id) DO UPDATE SET ord=excluded.ord,
-                                     source_title=COALESCE(excluded.source_title,works.source_title),
-                                     total=COALESCE(excluded.total,works.total)""", [
-                        (row["aweme_id"], row.get("published_at") or int(row["aweme_id"]) >> 32, i,
-                         row.get("title") or None, row.get("comment_count")) for i, row in enumerate(ordered)])
-            db.set(f"opencli:{profile}:{platform}", result)
-            db.set("opencli:last_profile", profile)
-        return result
-    except platform_bridge.BridgeError as error:
-        return error.status, error.payload()
-
-
-def api_opencli_status(_qs):
-    if DEMO:
-        return 409, {"message": "请在正式工作台里连接账号。"}
-    try:
-        return {**platform_bridge.profiles(), "preferred_profile": db.get("opencli:last_profile")}
-    except platform_bridge.BridgeError as error:
-        return error.status, error.payload()
-
-
-def api_opencli_snapshot(qs):
-    if DEMO:
-        return 409, {"message": "请在正式工作台里读取账号数据。"}
-    profile = qs.get("profile") or db.get("opencli:last_profile")
-    try:
-        platform_bridge.profile_args(profile)
-    except platform_bridge.BridgeError as error:
-        return error.status, error.payload()
-    snapshots = {}
-    if profile:
-        snapshots = {site: db.get(f"opencli:{profile}:{site}") for site in PLATFORM_SNAPSHOTS}
-    try:
-        appid, _ = weixin_drafts.connection(Path(DATA_DIR) / "weixin-connection.dpapi")
-    except platform_bridge.BridgeError:
-        return {"profile": profile, "snapshots": snapshots, "weixin_configured": False}
-    snapshots["weixin"] = db.get(f"opencli:weixin:{appid}")
-    return {"profile": profile, "snapshots": snapshots, "weixin_configured": True}
-
-
 def api_platform_preview(data):
     try:
         return platform_bridge.preview_submission(data)
@@ -4695,17 +4477,7 @@ def api_platform_preview(data):
         return error.status, error.payload()
 
 
-def api_weixin_connect(data):
-    if DEMO:
-        return 409, {"message": "请在正式工作台里连接公众号。"}
-    try:
-        result = weixin_drafts.connect_and_read(Path(DATA_DIR) / "weixin-connection.dpapi", data)
-        return cache_weixin_drafts(data["appid"].strip(), result)
-    except platform_bridge.BridgeError as error:
-        return error.status, error.payload()
-
-
-GET_ROUTES = {"/api/xhs/comments": api_xhs_comments,
+GET_ROUTES = {"/api/xhs/comments": platforms.xhs_comments,
               "/api/state": api_state, "/api/comments": api_comments, "/api/search": api_search,
               "/api/videotext": api_videotext, "/api/videocomments": api_videocomments, "/api/avatar": api_avatar,
               "/api/insights": api_insights, "/api/topics": api_topics_get, "/api/ideas": api_ideas,
@@ -4713,9 +4485,9 @@ GET_ROUTES = {"/api/xhs/comments": api_xhs_comments,
               "/api/analysis/export": api_analysis_export, "/api/settings": api_settings, "/api/an/tasks": api_an_tasks,
               "/api/an/reports": api_an_reports, "/api/an/report": api_an_report,
               "/api/an/report/export": api_an_report_export, "/api/brief": api_brief, "/api/setup": api_setup,
-              "/api/opencli": api_opencli, "/api/opencli/status": api_opencli_status,
-              "/api/opencli/snapshot": api_opencli_snapshot}
-POST_ROUTES = {"/api/xhs/sync": api_xhs_sync, "/api/xhs/reply": api_xhs_reply,
+              "/api/opencli": platforms.read, "/api/opencli/status": platforms.status,
+              "/api/opencli/snapshot": platforms.snapshots}
+POST_ROUTES = {"/api/xhs/sync": platforms.start_xhs_sync, "/api/xhs/reply": platforms.reply_xhs,
                "/api/reply": api_reply, "/api/label": api_label, "/api/followup": api_followup,
                "/api/seen": api_seen, "/api/refresh": api_refresh, "/api/auth/begin": api_auth_begin,
                "/api/auth/complete": api_auth_complete, "/api/avatar/preview": api_voice_preview,
@@ -4726,7 +4498,7 @@ POST_ROUTES = {"/api/xhs/sync": api_xhs_sync, "/api/xhs/reply": api_xhs_reply,
                "/api/settings/ai/test": api_settings_ai_test, "/api/settings/save": api_settings_save,
                "/api/an/estimate": api_an_estimate, "/api/an/start": api_an_start, "/api/an/cancel": api_an_cancel,
                "/api/an/report/delete": api_an_report_delete, "/api/opencli/preview": api_platform_preview,
-               "/api/opencli/weixin/connect": api_weixin_connect}
+               "/api/opencli/weixin/connect": platforms.connect_weixin}
 # 网页只许加载本机的脚本和样式；图片（头像、封面）和试听音频来自抖音的 https 地址。不许被别的网页套在框里。
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; "
        "media-src https:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
@@ -4956,7 +4728,7 @@ def main():
     else:
         db_init()
         an_boot()
-        if not board_profile():
+        if not platforms.preferred_profile():
             load_cli_version()
         if IS_WIN and not SYS.get("private_dir"):
             print("提醒：没能把 data 文件夹设成只有你自己能读。这台电脑要是还有别人用，把整个工作台文件夹放在你自己的用户文件夹里。")

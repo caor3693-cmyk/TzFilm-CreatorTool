@@ -1398,13 +1398,13 @@ server.db.set("opencli:xhs-test:xiaohongshu", {"items": [{"id": iid, "title": "�
 server.db.set(f"xhs:comments:xhs-test:{iid}", {"rows": [{"cid": "def" * 8, "parent": "", "nick": "观众", "text": "怎么做？",
               "uid": "fixture", "is_me": False, "digg": 0}], "total": 1, "synced_at": now})
 xpayload = {"item": iid, "cid": "def" * 8, "text": "示例回复"}
-with patch.object(server, "xhs_command", side_effect=[{"status": "ready"}, {"status": "unknown"}]) as cmd:
-    check(server.api_xhs_reply({**xpayload, "confirmed": "true"})[0] == 400 and not cmd.called, "小红书公开回复必须明确确认")
-    check(server.api_xhs_reply({**xpayload, "item": "abc"})[0] == 400 and not cmd.called, "仅能回复当前账号目录内的笔记")
-    check(server.api_xhs_reply({**xpayload, "check": True})["status"] == "ready" and cmd.call_args.args[1] == "reply-check", "试填只走取消路径")
-    check(server.api_xhs_reply({**xpayload, "confirmed": True})[0] == 502 and cmd.call_args.args[1] == "reply"
-          and server.api_xhs_reply({**xpayload, "confirmed": True})[0] == 409 and cmd.call_count == 2, "回执不确定时不会二次发送")
-check(server.api_xhs_comments({"item": iid})["rows"][0]["text"] == "怎么做？"
+with patch.object(server.platforms, "_xhs_command", side_effect=[{"status": "ready"}, {"status": "unknown"}]) as cmd:
+    check(server.platforms.reply_xhs({**xpayload, "confirmed": "true"})[0] == 400 and not cmd.called, "小红书公开回复必须明确确认")
+    check(server.platforms.reply_xhs({**xpayload, "item": "abc"})[0] == 400 and not cmd.called, "仅能回复当前账号目录内的笔记")
+    check(server.platforms.reply_xhs({**xpayload, "check": True})["status"] == "ready" and cmd.call_args.args[1] == "reply-check", "试填只走取消路径")
+    check(server.platforms.reply_xhs({**xpayload, "confirmed": True})[0] == 502 and cmd.call_args.args[1] == "reply"
+          and server.platforms.reply_xhs({**xpayload, "confirmed": True})[0] == 409 and cmd.call_count == 2, "回执不确定时不会二次发送")
+check(server.platforms.xhs_comments({"item": iid})["rows"][0]["text"] == "怎么做？"
       and len(server.xhs_audience("xhs-test")[1]) == 1 and iid not in server.analyze(), "两个平台的评论与分析样本独立")
 p, err = server.an_params("mine", {"platform": "xiaohongshu", "local_only": True})
 with patch.object(server, "ai_key", side_effect=AssertionError("本机统计不应读取 AI 凭据")):
@@ -1420,12 +1420,37 @@ with patch.object(server, "find_cli", side_effect=AssertionError("OpenCLI 看板
           and server.api_setup({})["done"], "OpenCLI 账号可直接进入首页")
 
 items = [{"aweme_id": "199", "published_at": 10}, {"aweme_id": "202", "published_at": 11}]
-with patch.object(bridge, "read_items", return_value={"items": items}):
+with patch.object(bridge, "read_archive", return_value={"items": items}):
     check(server.task_works()[0] and server.recent_items()[:2] == ["202", "199"]
           and server.db.one("SELECT ord FROM works WHERE item_id='201'")[0] >= 999,
           "自动刷新采用浏览器的完整目录，保留历史作品并更新最近作品顺序")
 
-wx = server.weixin_drafts
+preferred = server.platforms.preferred_profile()
+latest = server.platforms.browser_snapshot(preferred, "douyin")
+with patch.object(bridge, "read_archive", return_value={"items": [{"aweme_id": "9999"}]}):
+    mismatch = server.GET_ROUTES["/api/opencli"]({"platform": "douyin", "profile": "other-account"})
+    check(mismatch[0] == 409 and server.platforms.preferred_profile() == preferred
+          and server.platforms.browser_snapshot(preferred, "douyin") == latest,
+          "浏览器账号不匹配时保留上一次完整目录和已选账号")
+with patch.object(bridge, "read_archive", return_value={"items": items[:1]}), \
+        patch.object(server.db, "set", side_effect=sqlite3.OperationalError("fixture: storage unavailable")):
+    try:
+        server.GET_ROUTES["/api/opencli"]({"platform": "douyin", "profile": preferred})
+    except sqlite3.OperationalError:
+        pass
+    else:
+        raise AssertionError("应触发模拟的缓存保存异常")
+check(server.recent_items()[:2] == ["202", "199"] and server.platforms.browser_snapshot(preferred, "douyin") == latest,
+      "缓存写入失败会回滚抖音作品排序，旧目录仍与数据库一致")
+with patch.object(bridge, "command", return_value=[None]):
+    try:
+        bridge.read_archive("douyin", preferred)
+    except bridge.BridgeError as error:
+        check(error.status == 502, "平台目录响应结构有误时返回明确错误")
+    else:
+        raise AssertionError("必须拒绝无效目录响应")
+
+import weixin_drafts as wx
 test_day = str(wx.datetime.now(wx.BEIJING).date() - wx.timedelta(days=1))
 responses = [{"image_count": 0}, bridge.BridgeError(403, "无权限（48001）"), {"list": []},
              {"list": [{"ref_date": test_day, "detail": {"read_user": 13, "share_user": 0}}]}]
@@ -1434,6 +1459,10 @@ with patch.object(wx, "access_token", return_value="unit-test"), patch.object(wx
     check(overview["metrics"] == {"图片素材": 0, "昨日阅读人数": 13, "昨日分享人数": 0}
           and set(overview["errors"]) == {"关注人数", "已发表内容"}, "微信公众号区分真实零值、缺少记录和权限限制")
 draft = {"items": [], "total": 0}
-server.cache_weixin_drafts("wx-fixture", {**draft, "overview": overview})
-check(server.cache_weixin_drafts("wx-fixture", draft)["overview"] == overview, "单独同步草稿时保留公众号指标")
+with patch.object(wx, "connection", return_value=("wx-fixture", "test")), \
+        patch.object(wx, "read_drafts", side_effect=[dict(draft), dict(draft)]), \
+        patch.object(wx, "account_overview", return_value=overview):
+    read_platform = server.GET_ROUTES["/api/opencli"]
+    read_platform({"platform": "weixin", "overview": "1"})
+    check(read_platform({"platform": "weixin"})["overview"] == overview, "单独同步草稿时保留公众号指标")
 print(f"\n全部通过：{OK} 项检查，假 CLI 被调用 {len(CALLS)} 次，真 CLI 0 次。")

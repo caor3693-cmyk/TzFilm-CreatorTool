@@ -11,12 +11,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-READS = {
-    "douyin": ("videos", ("aweme_id", "title", "status", "play_count", "digg_count", "comment_count",
-                          "collect_count", "share_count", "duration")),
-    "weixin": ("drafts", ("Title", "Time")),
-    "xiaohongshu": ("creator-notes", ("id", "title", "date", "views", "likes", "collects", "comments", "url")),
-}
 SITES = {
     "douyin": "抖音创作者中心",
     "weixin": "微信公众号后台",
@@ -195,26 +189,15 @@ def profile_args(profile):
     return ["--profile=" + profile]
 
 
-def read_items(qs):
-    platform = qs.get("platform")
-    if platform not in READS:
+def read_archive(platform, profile):
+    if platform not in ("douyin", "xiaohongshu"):
         raise BridgeError(400, "请选择要读取的平台。")
-    if platform in ("douyin", "xiaohongshu"):
-        args = [*profile_args(qs.get("profile")), "tzfilm-" + platform, "archive", "-f", "json"]
-        result = command(args, timeout=160, platform=platform, archive=True)
-        if not isinstance(result, list) or len(result) != 1 or not isinstance(result[0].get("items"), list):
-            raise BridgeError(502, "平台未返回完整作品列表，保留上次同步的数据。")
-        return result[0]
-    action, fields = READS[platform]
-    args = [*profile_args(qs.get("profile")), platform, action, "--limit", "10", "-f", "json"]
-    rows = command(args, platform=platform)
-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise BridgeError(502, "OpenCLI 的列表格式发生变化，请检查适配器版本。")
-    items = [{key: row.get(key) for key in fields} for row in rows]
-    if platform == "douyin":
-        for item in items:
-            item["aweme_id"] = str(item["aweme_id"] or "")
-    return {"items": items}
+    args = [*profile_args(profile), "tzfilm-" + platform, "archive", "-f", "json"]
+    result = command(args, timeout=160, platform=platform, archive=True)
+    if (not isinstance(result, list) or len(result) != 1 or not isinstance(result[0], dict)
+            or not isinstance(result[0].get("items"), list)):
+        raise BridgeError(502, "平台未返回完整作品列表，保留上次同步的数据。")
+    return result[0]
 
 
 def submission_metadata(data, *, preview=False):

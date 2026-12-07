@@ -258,7 +258,7 @@ ARGS = {"/api/comments": {"item": works[0]["item_id"]}, "/api/search": {"kind": 
         "/api/analysis/export": {"id": V1}, "/api/an/reports": {"kind": "radar"}, "/api/an/report": {"id": str(full["radar"]["id"])},
         "/api/an/report/export": {"id": str(full["bench"]["id"])}}
 original_reads = {p: fn for p, fn in server.GET_ROUTES.items() if not p.startswith(("/api/opencli", "/api/xhs/"))}
-check(server.api_xhs_comments({})[0] == 409 and server.api_xhs_sync({})[0] == 409 and not TRIPS,
+check(server.platforms.xhs_comments({})[0] == 409 and server.platforms.start_xhs_sync({})[0] == 409 and not TRIPS,
       "演示模式不会访问小红书真实账号")
 bad = [p for p, fn in original_reads.items() if isinstance(fn(ARGS.get(p, {})), tuple)]
 check(not bad and len(original_reads) == 19 and not TRIPS, "原有读接口在演示模式正常返回")
