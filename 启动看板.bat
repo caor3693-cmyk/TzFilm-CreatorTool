@@ -15,6 +15,7 @@ set "CHECK=import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"
 py -3 -c "%CHECK%" >nul 2>nul && set "PY=py -3"
 if not defined PY python -c "%CHECK%" >nul 2>nul && set "PY=python"
 if not defined PY python3 -c "%CHECK%" >nul 2>nul && set "PY=python3"
+if not defined PY if exist "%USERPROFILE%\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe" set PY="%USERPROFILE%\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe"
 if not defined PY goto nopython
 
 %PY% -I server.py --open %*

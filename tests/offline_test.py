@@ -89,8 +89,11 @@ wal = os.path.join(tmp, "dashboard.db-wal")
 check((not os.path.exists(wal) or os.path.getsize(wal) == 0) and os.path.getsize(server.DB_PATH) > 8192
       and server.q1("SELECT COUNT(*) AS n FROM followers")["n"] == 2, "重启时把临时文件里的数据并回主库，数据都在")
 server.x("DELETE FROM followers WHERE ts=1700000600")
-check(stat.S_IMODE(os.stat(tmp).st_mode) == 0o700, "data 目录权限是 700")
-check(stat.S_IMODE(os.stat(server.DB_PATH).st_mode) == 0o600, "数据库文件权限是 600")
+if os.name == "nt":
+    check(server.SYS["private_dir"], "data 目录已经应用当前 Windows 用户的访问权限")
+else:
+    check(stat.S_IMODE(os.stat(tmp).st_mode) == 0o700, "data 目录权限是 700")
+    check(stat.S_IMODE(os.stat(server.DB_PATH).st_mode) == 0o600, "数据库文件权限是 600")
 server.x("DELETE FROM snippets")
 server.CONN.close(); server.db_init()
 check(server.q1("SELECT COUNT(*) AS n FROM snippets")["n"] == 0, "删光常用回复后重启，不会又塞回来")
@@ -194,7 +197,7 @@ check(daily[0]["from_start"] and daily[2]["gap_days"] == 1, "第一天标了「�
 check(st["followers"]["current"] == 1112 and st["followers"]["since"] == base - 3 * day, "当前粉丝数和开始记录的时间对")
 w = {x["item_id"]: x for x in st["works"]}
 check(w["100"]["unanswered"] == 2 and w["100"]["new"] == 0, "作品 A：2 个提问没回；第一次拉的评论都算看过")
-check(w["100"]["grow"]["d"] == 0 and w["200"]["stored"] == 3, "作品增长和已存条数有了")
+check(w["100"]["grow"] is None and w["200"]["stored"] == 3, "首次采样保留真实评论条数，增长要等第二次采样")
 check(len(st["snippets"]) == 6 and st["ideas_n"] == 0, "总览带上常用回复和选题库条数")
 check(st["sys"]["calls_today"] == 2 and st["sys"]["fails_today"] == 0, "今天调了 2 次接口（两次拉评论）")
 PAGES["100"].append(cmt(8, "新来的：这个工具收费吗", "新人", "u8", ct=now - 5))
@@ -580,7 +583,8 @@ r = server.api_settings_ai({"key": "  " + KEY + "\n"})
 sp = os.path.join(server.DATA_DIR, "secrets.json")
 check(r["ai"] == {**r["ai"], "configured": True, "source": "file", "tail": "WXYZ"} and KEY not in json.dumps(r),
       "存 key：只回「已设置 · 末 4 位」，不把 key 吐回来")
-check(stat.S_IMODE(os.stat(sp).st_mode) == 0o600 and json.load(open(sp))["deepseek_api_key"] == KEY, "key 存在 data/secrets.json，权限 600")
+private = server.SYS["private_dir"] if os.name == "nt" else stat.S_IMODE(os.stat(sp).st_mode) == 0o600
+check(private and json.load(open(sp))["deepseek_api_key"] == KEY, "key 存在当前账号的私有目录")
 check(server.q1("SELECT COUNT(*) AS n FROM kv WHERE v LIKE ?", ("%" + KEY + "%",))["n"] == 0, "key 不进数据库")
 check(server.api_settings_ai({"model": "bad model!"})[0] == 400, "模型名乱写会被拒绝")
 check(server.api_settings_ai({"model": "deepseek-v4-pro"})["ai"]["model"] == "deepseek-v4-pro"
@@ -996,13 +1000,15 @@ check(code == 200 and server.TOKEN in html and "__DASH_TOKEN__" not in html, "�
 check("script-src 'self'" in hdr.get("Content-Security-Policy", "") and hdr.get("X-Frame-Options") == "DENY", "带内容安全策略，不许被别的网页套框")
 # 网页里允许出现的外部地址只有这几种「点了才打开的链接」和输入框里的示例，没有任何会自动加载的东西
 LINKS_OK = ("https://www.iesdouyin.com/share/video/", "https://lf3-cdn-tos.draftstatic.com/", "https://www.douyin.com/video/",
+            "https://creator.douyin.com/", "https://creator.xiaohongshu.com/", "https://developers.weixin.qq.com/platform/",
+            "https://mp.weixin.qq.com/", "https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk",
             "https://v.douyin.com/", "https://platform.deepseek.com/", "https://github.com/TradingAi666/TzFilm-CreatorTool")
 check(all(u.startswith(LINKS_OK) for u in _re.findall(r"https?://[^\s'\"`)<]+", html)) and html.count('<link rel="stylesheet" href="/static/style.css">') == 1
       and html.count('<link rel="stylesheet"') == 1 and html.count("<script src=\"/static/") == 3 and html.count('<script type="module" src="/static/motion.js"></script>') == 1
       and html.count("<script") == 4 and "<script>" not in html and "<style" not in html and " style=" not in html.split("<body")[0],
       "首页只加载本机的 1 份样式和 4 个脚本（3 个普通脚本 + 1 个动效模块），出现的外部地址只有输入框里的示例链接")
 STATIC_FILES = ("app.js", "analysis.js", "mask.js", "motion.js", "world.js", "style.css")
-for p in tuple("/static/" + n for n in STATIC_FILES) + ("/static/favicon.svg",):
+for p in tuple("/static/" + n for n in STATIC_FILES) + ("/static/favicon.svg", "/static/collector.html"):
     check(http(p)[0] == 200, f"{p} 能取到")
 for name in STATIC_FILES:
     src = open(os.path.join(PROJECT, "static", name), encoding="utf-8").read()
@@ -1016,7 +1022,7 @@ NODE_EARLY = shutil.which("node")
 STATIC = os.path.join(PROJECT, "static")
 front = {n: open(os.path.join(STATIC, n), encoding="utf-8").read() for n in STATIC_FILES}
 front["index.html"] = open(os.path.join(STATIC, "index.html"), encoding="utf-8").read()
-check(sorted(os.listdir(STATIC)) == sorted(STATIC_FILES + ("index.html", "favicon.svg")), "static 目录里只有这一套界面的 8 个文件，没有子目录")
+check(sorted(os.listdir(STATIC)) == sorted(STATIC_FILES + ("index.html", "favicon.svg", "collector.html")), "static 目录只包含看板资源及后台采集提示页")
 check(all(http(p)[0] == 404 for p in ("/static/theme.js", "/static/look.css", "/static/look-a.css", "/static/look-b.css", "/static/look.js", "/static/look-a.js",
                                       "/static/look-b.js", "/static/vendor/three/three.module.min.js", "/static/vendor", "/static/.hidden", "/static//app.js",
                                       "/static/%2e%2e/server.py", "/static/a/b.js")),
@@ -1042,13 +1048,13 @@ check("transition: all" not in front["style.css"] and "prefers-reduced-motion" i
 check(not _re.search(r"transition:[^;]*\b(width|height|top|left|right|bottom|margin|padding)\b", front["style.css"])
       and not _re.search(r"@keyframes[^}]*\{[^}]*\b(width|height|top|left|margin)\s*:", front["style.css"]),
       "动效只动 transform / opacity / filter / clip-path / 颜色，不动会引起重排的属性")
-# 信息架构：九个页面的顺序和名字，全站只有这一种叫法
+# 信息架构：页面的顺序和名字
 NAV = [("brief", "看板"), ("comments", "评论"), ("radar", "赛道雷达"), ("bench", "对标分析"), ("pulse", "大盘风向"), ("research", "选题库"),
-       ("mine", "我的观众"), ("overview", "账号数据"), ("avatar", "AI 分身")]
+       ("mine", "我的观众"), ("overview", "账号数据"), ("avatar", "AI 分身"), ("platforms", "平台接入")]
 nav_html = front["index.html"][front["index.html"].index('<nav class="nav"'):front["index.html"].index("</nav>")]
-check(_re.findall(r'data-tab="(\w+)"[^>]*><span>([^<]+)</span>', nav_html) == NAV, "导航是这九个页面、这个顺序、这些名字")
+check(_re.findall(r'data-tab="(\w+)"[^>]*><span>([^<]+)</span>', nav_html) == NAV, "导航沿用原有页面顺序，末尾增加平台接入")
 check(_re.findall(r'class="nav-group"[^>]*>([^<]+)<', nav_html) == ["每天", "找选题", "看自己"], "导航分三组：每天 / 找选题 / 看自己")
-check(all(f"{k}: '{v}'" in front["app.js"] for k, v in NAV) and "const TABS = ['brief', 'comments', 'radar', 'bench', 'pulse', 'research', 'mine', 'overview', 'avatar']" in front["app.js"],
+check(all(f"{k}: '{v}'" in front["app.js"] for k, v in NAV) and f"const TABS = {[k for k, _ in NAV]}" in front["app.js"],
       "页面标题、数字键 1–9 的顺序和导航一致")
 check(not any(w in front["index.html"] + front["app.js"] + front["world.js"] + front["motion.js"] for w in ("今日简报", "注意力雷达", "我的账号", "选题研究", "左边栏"))
       and all(front["analysis.js"].count(w) == 1 for w in ("注意力雷达", "我的账号")) and "今日简报" not in front["analysis.js"]
@@ -1324,4 +1330,94 @@ check(all(tuple(c[:2]) in READS or (c[:2] == ["comment", "reply"] and "--yes" in
       "整套测试里用到的命令只有读评论、搜索、拿文字稿（外加那 3 次回复保护测试）；分析功能没有任何写操作")
 yes = [c for c in CALLS if "--yes" in c]
 check(all(c[:2] == ["comment", "reply"] for c in yes) and len(yes) == 3, "带 --yes 的只有假 CLI 里的 3 次回复测试（被挡住的重复发送根本没到 CLI）")
+
+# Regressions for installations whose official CLI only exposes video/auth.
+from unittest.mock import patch
+
+pages = [{"ItemIds": ["201", "200"], "HasMore": True, "Cursor": 50},
+         {"ItemIds": ["200", "199"], "HasMore": False}]
+with patch.object(server.GATE, "run", side_effect=[wrap(p) for p in pages]) as page_call:
+    check(server.task_works()[0] and page_call.call_args.args[0][-2:] == ["--max-time", "50"]
+          and server.q1("SELECT ord FROM works WHERE item_id='199'")[0] == 2, "历史作品翻到末页，跨页重复编号只计一次")
+with patch.object(server.GATE, "run", side_effect=[wrap(pages[0]), wrap(pages[0])]):
+    check(not server.task_works()[0] and server.q1("SELECT ord FROM works WHERE item_id='199'")[0] == 2,
+          "游标重复会保留上一份完整记录")
+server.store_page("199", [cmt("99", "这个怎么用", "观众甲")], "", now)
+payload = {"item": "199", "cid": "99", "text": "看第二步", "confirmed": True}
+missing = {"ok": False, "error": {"code": "INVALID_ARGUMENT", "message": "unknown command comment"}}
+with patch.object(server.GATE, "run", return_value=missing), patch.object(server, "verify_reply"), \
+        patch.object(server, "browser_read", return_value=[{"status": "unknown", "message": "待核对"}]) as creator:
+    check(server.api_reply({**payload, "confirmed": "false"})[0] == 400 and not creator.called,
+          "字符串不能代替确认按钮")
+    result = server.api_reply(payload)
+    check(result["status"] == "unknown" and creator.call_args.kwargs["write"]
+          and creator.call_args.args[0][3:6] == ["199", "观众甲", "这个怎么用"], "回复定位使用本机已保存的作品、作者和原文")
+    check(server.api_reply(payload)[0] == 409 and creator.call_count == 1, "浏览器回执不确定时阻止重复发送")
+server._official_missing.clear()
+bridge = server.platform_bridge
+with patch.object(bridge.os, "name", "nt"), patch.object(bridge, "launcher", return_value=["node", "cli"]), \
+        patch.object(bridge, "prepare_background_window") as prepare, patch.object(bridge.subprocess, "run") as run:
+    run.return_value.stdout, run.return_value.returncode = '{"ok":true,"data":[]}', 0
+    bridge.command(["--profile=fixture", "douyin", "videos"], platform="douyin")
+    check(prepare.call_count == 1 and run.call_args.kwargs["env"]["OPENCLI_WINDOW"] == "background",
+          "桌面看板读取前准备后台专窗，显式要求不抢前台")
+    prepare.side_effect = bridge.BridgeError(503, "未就绪")
+    try:
+        bridge.command(["--profile=fixture", "douyin", "videos"], platform="douyin")
+    except bridge.BridgeError as error:
+        check(error.status == 503 and run.call_count == 1, "专窗未就绪时不会退回弹窗抓取")
+for site, action, files, receipt in [
+    ("douyin", "draft", ["video.mp4"], "✅ 草稿已保存，可在创作中心继续编辑"),
+    ("weixin", "draft", [], "draft saved"),
+    ("xiaohongshu", "draft", ["cover.png"], "✅ 暂存成功"),
+    ("xiaohongshu", "publish", ["cover.png"], "✅ 发布成功"),
+]:
+    metadata = {"platform": site, "operation": action, "profile": "test", "title": "样例", "content": "文案", "visibility": "private"}
+    with patch.object(bridge, "launcher", return_value=["opencli"]), patch.object(bridge, "command", return_value=[{"status": receipt}]) as submit:
+        check(bool(bridge.submit(metadata, files)["message"]) and submit.call_count == 1
+              and submit.call_args.kwargs["write"], f"{site} {action} 用模拟平台回执验证，只提交一次")
+server.kv_set("opencli:last_profile", "xhs-test")
+iid = "abc" * 8
+server.kv_set("opencli:xhs-test:xiaohongshu", {"items": [{"id": iid, "title": "测试笔记", "comments": "1"}]})
+server.kv_set(f"xhs:comments:xhs-test:{iid}", {"rows": [{"cid": "def" * 8, "parent": "", "nick": "观众", "text": "怎么做？",
+              "uid": "fixture", "is_me": False, "digg": 0}], "total": 1, "synced_at": now})
+xpayload = {"item": iid, "cid": "def" * 8, "text": "示例回复"}
+with patch.object(server, "xhs_command", side_effect=[{"status": "ready"}, {"status": "unknown"}]) as cmd:
+    check(server.api_xhs_reply({**xpayload, "confirmed": "true"})[0] == 400 and not cmd.called, "小红书公开回复必须明确确认")
+    check(server.api_xhs_reply({**xpayload, "item": "abc"})[0] == 400 and not cmd.called, "仅能回复当前账号目录内的笔记")
+    check(server.api_xhs_reply({**xpayload, "check": True})["status"] == "ready" and cmd.call_args.args[1] == "reply-check", "试填只走取消路径")
+    check(server.api_xhs_reply({**xpayload, "confirmed": True})[0] == 502 and cmd.call_args.args[1] == "reply"
+          and server.api_xhs_reply({**xpayload, "confirmed": True})[0] == 409 and cmd.call_count == 2, "回执不确定时不会二次发送")
+check(server.api_xhs_comments({"item": iid})["rows"][0]["text"] == "怎么做？"
+      and len(server.xhs_audience("xhs-test")[1]) == 1 and iid not in server.analyze(), "两个平台的评论与分析样本独立")
+p, err = server.an_params("mine", {"platform": "xiaohongshu", "local_only": True})
+with patch.object(server, "ai_key", side_effect=AssertionError("本机统计不应读取 AI 凭据")):
+    t = server.Task(-1, "mine", p)
+    with patch.object(t, "at"), patch.object(t, "ai", side_effect=AssertionError("本机统计不应调用 AI")):
+        _title, key, blocks, _ = server.run_mine(t)
+    check(not err and key == "小红书:xhs-test" and server.an_estimate("mine", p)["ai"] == 0
+          and any(b.get("title") == "提问集中的笔记" for b in blocks), "小红书本机分析全程不读取 AI 凭据，只使用当前账号的样本")
+with patch.object(server, "find_cli", side_effect=AssertionError("OpenCLI 看板不应查找官方 CLI")), \
+        patch.object(server.GATE, "run", side_effect=AssertionError("OpenCLI 看板不应要求扫码")), \
+        patch.object(server, "browser_profile", return_value={"followers": 20}):
+    check(server.task_auth()[0] and server.api_setup({})["steps"]["login"]
+          and server.api_setup({})["done"], "OpenCLI 账号可直接进入首页")
+
+items = [{"aweme_id": "199", "published_at": 10}, {"aweme_id": "202", "published_at": 11}]
+with patch.object(bridge, "read_items", return_value={"items": items}):
+    check(server.task_works()[0] and server.recent_items()[:2] == ["202", "199"]
+          and server.q1("SELECT ord FROM works WHERE item_id='201'")[0] >= 999,
+          "自动刷新采用浏览器的完整目录，保留历史作品并更新最近作品顺序")
+
+wx = server.weixin_drafts
+test_day = str(wx.datetime.now(wx.BEIJING).date() - wx.timedelta(days=1))
+responses = [{"image_count": 0}, bridge.BridgeError(403, "无权限（48001）"), {"list": []},
+             {"list": [{"ref_date": test_day, "detail": {"read_user": 13, "share_user": 0}}]}]
+with patch.object(wx, "access_token", return_value="unit-test"), patch.object(wx, "api_post", side_effect=responses):
+    overview = wx.account_overview("test", "test")
+    check(overview["metrics"] == {"图片素材": 0, "昨日阅读人数": 13, "昨日分享人数": 0}
+          and set(overview["errors"]) == {"关注人数", "已发表内容"}, "微信公众号区分真实零值、缺少记录和权限限制")
+draft = {"items": [], "total": 0}
+server.cache_weixin_drafts("wx-fixture", {**draft, "overview": overview})
+check(server.cache_weixin_drafts("wx-fixture", draft)["overview"] == overview, "单独同步草稿时保留公众号指标")
 print(f"\n全部通过：{OK} 项检查，假 CLI 被调用 {len(CALLS)} 次，真 CLI 0 次。")

@@ -37,6 +37,7 @@
       <button type="button" data-tab="mine"><span>我的观众</span></button>
       <button type="button" data-tab="overview"><span>账号数据</span></button>
       <button type="button" data-tab="avatar"><span>AI 分身</span></button>
+      <button type="button" data-tab="platforms"><span>平台接入</span></button>
     </nav>
 
     <button type="button" class="jump" id="open-palette" title="快速跳转"><span>快速跳转</span><kbd id="palette-kbd">⌘K</kbd></button>
@@ -81,6 +82,24 @@
     </div>
 
     <main id="main" tabindex="-1">
+      <div id="board-platforms" hidden>
+        <div class="seg" role="group" aria-label="看板平台">
+          <button type="button" data-site="douyin">抖音</button>
+          <button type="button" data-site="xiaohongshu">小红书</button>
+          <button type="button" data-site="weixin">微信公众号</button>
+        </div>
+        <button type="button" class="btn ghost sm" id="ask-card-toggle" hidden></button>
+      </div>
+      <section id="xhs-comments" class="view panel" hidden>
+        <div class="composer-tools"><label class="grow">笔记 <select id="xhs-note" class="field"></select></label>
+          <button type="button" class="btn ghost sm" id="xhs-sync">同步全部评论</button></div>
+        <p id="xhs-progress" class="note" role="status"></p><div id="xhs-list"></div>
+      </section>
+      <section id="board-other" class="view" aria-live="polite" hidden>
+        <div class="composer-tools" id="xhs-links" hidden><button type="button" class="btn ghost sm" data-xgo="comments">查看笔记评论</button><button type="button" class="btn ghost sm" data-xgo="mine">我的观众</button></div>
+        <div class="stats" id="board-note-stats" hidden></div>
+        <div class="panel"><h2 id="board-other-title"></h2><p class="note" id="board-other-status"></p><div id="board-other-items"></div></div>
+      </section>
       <section id="view-brief" class="view active"><div id="brief-stage"></div><div id="brief-root"></div></section>
       <section id="view-radar" class="view"><div id="an-radar"></div></section>
       <section id="view-bench" class="view"><div id="an-bench"></div></section>
@@ -101,7 +120,7 @@
                 <button type="button" data-m="line" class="on">走势</button><button type="button" data-m="daily">每日新增</button>
               </div>
               <div class="seg" id="fol-range" role="group" aria-label="时间范围">
-                <button type="button" data-r="1" class="on">24 小时</button><button type="button" data-r="7">7 天</button><button type="button" data-r="0">全部</button>
+                <button type="button" data-r="1" class="on" aria-pressed="true">24 小时</button><button type="button" data-r="7" aria-pressed="false">7 天</button><button type="button" data-r="0" aria-pressed="false">全部</button>
               </div>
             </div>
           </div>
@@ -158,8 +177,8 @@
 
         <div class="panel">
           <div class="panel-head">
-            <h2>最近作品</h2>
-            <span class="note">抖音 CLI 拿不到自己作品的标题和播放数据，名字点一下就能改</span>
+            <h2>历史作品</h2>
+            <span class="note">点击作品名可修改它在看板里的显示名称</span>
           </div>
           <div id="works-table" class="works-table"></div>
         </div>
@@ -281,6 +300,62 @@
         <div class="panel">
           <div class="panel-head"><h2>人设</h2><span class="note" id="av-ts"></span></div>
           <div id="av-profile" class="profile"></div>
+        </div>
+      </section>
+      <section id="view-platforms" class="view">
+        <div class="panel" id="platform-bridge">
+          <div class="panel-head">
+            <div>
+              <h2>平台数据</h2>
+              <p id="platform-bridge-status" class="note" role="status">正在检查 OpenCLI…</p>
+            </div>
+            <button type="button" class="btn primary sm" id="platform-check">刷新平台数据</button>
+          </div>
+          <label id="platform-profiles" hidden>使用的浏览器 <select id="platform-profile"></select></label>
+          <p id="platform-bridge-help" class="note" hidden>在桌面 Edge 或 Chrome 中添加 OpenCLI 扩展，再用同一个浏览器登录下方的创作者后台。Edge 会提示允许来自其他商店的扩展。 <a href="https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk" target="_blank" rel="noopener noreferrer">安装 OpenCLI 扩展</a></p>
+        </div>
+        <div class="grid-2">
+          <div class="panel first">
+            <div class="panel-head">
+              <h2>抖音</h2>
+              <div class="toolbar">
+                <button type="button" class="btn ghost sm" data-platform="douyin">读取作品</button>
+                <button type="button" class="btn primary sm" data-compose="douyin">上传视频</button>
+              </div>
+            </div>
+            <p class="note"><a href="https://creator.douyin.com/" target="_blank" rel="noopener noreferrer">打开抖音创作者中心</a></p>
+            <p id="platform-sync-douyin" class="note" role="status"></p>
+            <div id="platform-douyin" class="list"></div>
+            <p id="submission-douyin" class="note" aria-live="polite" hidden></p>
+          </div>
+          <div class="panel first">
+            <div class="panel-head">
+              <h2>微信公众号</h2>
+              <div class="toolbar">
+                <button type="button" class="btn ghost sm" id="weixin-connect">连接公众号 API</button>
+                <button type="button" class="btn ghost sm" data-platform="weixin">读取草稿</button>
+                <button type="button" class="btn primary sm" data-compose="weixin">写图文</button>
+              </div>
+            </div>
+            <p class="note"><a href="https://mp.weixin.qq.com/" target="_blank" rel="noopener noreferrer">打开微信公众号后台</a></p>
+            <p class="note">草稿箱接入需要公众号的开发者凭据。 <a href="https://developers.weixin.qq.com/platform/" target="_blank" rel="noopener noreferrer">去微信开发者平台查找</a></p>
+            <p id="platform-sync-weixin" class="note" role="status"></p>
+            <div id="platform-weixin" class="list" aria-live="polite"><p class="note">通过微信官方 API 读取草稿箱，发布在公众号后台完成。</p></div>
+            <p id="submission-weixin" class="note" aria-live="polite" hidden></p>
+          </div>
+          <div class="panel first">
+            <div class="panel-head">
+              <h2>小红书</h2>
+              <div class="toolbar">
+                <button type="button" class="btn ghost sm" data-platform="xiaohongshu">读取笔记</button>
+                <button type="button" class="btn primary sm" data-compose="xiaohongshu">发图文笔记</button>
+              </div>
+            </div>
+            <p class="note"><a href="https://creator.xiaohongshu.com/" target="_blank" rel="noopener noreferrer">打开小红书创作服务平台</a></p>
+            <p id="platform-sync-xiaohongshu" class="note" role="status"></p>
+            <div id="platform-xiaohongshu" class="list"></div>
+            <p id="submission-xiaohongshu" class="note" aria-live="polite" hidden></p>
+          </div>
         </div>
       </section>
     </main>

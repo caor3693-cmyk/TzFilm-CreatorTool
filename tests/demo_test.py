@@ -257,8 +257,14 @@ ARGS = {"/api/comments": {"item": works[0]["item_id"]}, "/api/search": {"kind": 
         "/api/videocomments": {"id": V1}, "/api/insights": {"days": "7", "topic": "钱和积分"}, "/api/analysis": {"id": V2, "set": "mine"},
         "/api/analysis/export": {"id": V1}, "/api/an/reports": {"kind": "radar"}, "/api/an/report": {"id": str(full["radar"]["id"])},
         "/api/an/report/export": {"id": str(full["bench"]["id"])}}
-bad = [p for p, fn in server.GET_ROUTES.items() if isinstance(fn(ARGS.get(p, {})), tuple)]
-check(not bad and len(server.GET_ROUTES) == 19 and not TRIPS, "把 19 个读接口挨个调一遍：全都正常返回，一次 CLI、一次外部请求都没有")
+original_reads = {p: fn for p, fn in server.GET_ROUTES.items() if not p.startswith(("/api/opencli", "/api/xhs/"))}
+check(server.api_xhs_comments({})[0] == 409 and server.api_xhs_sync({})[0] == 409 and not TRIPS,
+      "演示模式不会访问小红书真实账号")
+bad = [p for p, fn in original_reads.items() if isinstance(fn(ARGS.get(p, {})), tuple)]
+check(not bad and len(original_reads) == 19 and not TRIPS, "原有读接口在演示模式正常返回")
+check(all(server.GET_ROUTES["/api/opencli"]({"platform": k})[0] == 409 for k in ("douyin", "weixin", "xiaohongshu"))
+      and server.GET_ROUTES["/api/opencli/status"]({})[0] == 409 and not TRIPS,
+      "演示模式里的平台接入提示切回正式工作台，一次 CLI、一次外部请求都没有")
 
 # ------------------------------------------------------------------ 3. 写操作
 print("3. 网页上的写操作：不会真的发出去，只改演示数据或者回一句「演示模式：……」")
@@ -326,8 +332,12 @@ check(new["title"] == full["radar"]["title"] and new["params"] == server.DEMO_PA
       "新跑出来的报告和预置的是同一套虚构内容（不管填了什么关键词），末尾同样写明是虚构的")
 server.DEMO_STEP = 0.3
 tid = server.api_an_start({"kind": "mine", "params": {}, "confirmed": True})["task"]["id"]
-time.sleep(0.1)
-live = server.api_an_tasks({})["live"]
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    live = server.api_an_tasks({})["live"]
+    if live and live[0]["step"] == 1:
+        break
+    time.sleep(0.01)
 server.api_an_cancel({"id": tid})
 wait_tasks()
 server.DEMO_STEP = 0
@@ -369,7 +379,7 @@ fn = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
 reply_src = ast.get_source_segment(src, fn["api_reply"])
 first = fn["api_reply"].body[0]
 check(isinstance(first, ast.If) and ast.get_source_segment(src, first.test) == "DEMO" and "return demo_reply(b)" in ast.get_source_segment(src, first)
-      and all(k in reply_src for k in ('if not b.get("confirmed")', "now - 86400", "with SEND_LOCK", "target=verify_reply", '"--yes"]'))
+      and all(k in reply_src for k in ('b.get("confirmed") is not True', "now - 86400", "with SEND_LOCK", "target=verify_reply", '"--yes"]'))
       and "GATE" not in ast.get_source_segment(src, fn["demo_reply"]) and "run_cli" not in ast.get_source_segment(src, fn["demo_reply"]),
       "回复的三层保护原样都在；演示模式只是在它最前面多了一道判断，演示那条路里根本没有调 CLI 的代码")
 demo_fns = "".join(ast.get_source_segment(src, n) for name, n in fn.items() if name.startswith("demo_"))
@@ -551,7 +561,7 @@ probe.bind(("127.0.0.1", 0))
 free = probe.getsockname()[1]
 probe.close()
 env = dict(os.environ, DY_DASH_PORT=str(free), PYTHONIOENCODING="utf-8")
-proc = real_popen([sys.executable, "-I", os.path.join(PROJECT, "server.py"), "--demo"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=PROJECT)
+proc = real_popen([sys.executable, "-X", "utf8", "-I", os.path.join(PROJECT, "server.py"), "--demo"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=PROJECT)
 out_lines = []
 threading.Thread(target=lambda: [out_lines.append(server.decode_out(line)) for line in proc.stdout], daemon=True).start()
 t0 = time.time()

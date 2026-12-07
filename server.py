@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """抖音自媒体工作台 · 本地服务（只监听本机 127.0.0.1）
 
-数据全部通过抖音开放平台发布的 CLI douyin-open-cli 获取（本工具是第三方工具，不是抖音的产品）。
+抖音运营看板通过 douyin-open-cli 获取数据；平台接入页通过 OpenCLI 读取和投稿。
 - 后台定时拉：登录状态、账号资料、粉丝数、作品列表、最近几条作品的评论、自己发过的回复、AI 分身状态
 - 网页上操作：搜索选题、看文字稿和评论、回复评论（网页里二次确认才发）、试听分身音色、扫码登录
 - 用已经存下的数据在本机算：观众关心点（按关键词归类）、铁粉、粉丝每日新增、今天调了多少次接口
@@ -38,7 +38,16 @@ import urllib.request
 import webbrowser
 from collections import Counter, defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+# 启动脚本使用 -I。只在导入本项目的相邻模块时加入脚本目录。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import platform_bridge
+    import weixin_drafts
+finally:
+    sys.path.pop(0)
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("DY_DASH_PORT", "8790"))
@@ -99,7 +108,7 @@ RECENT_WORKS = 5      # 自动刷新评论的作品条数（最新的几条）
 HOT_WORKS = 2         # 其中最新的 2 条每轮（6 分钟）都刷
 COLD_EVERY = 1800     # 其余几条 30 分钟刷一次，少调点接口
 COMMENT_CAP = 400     # 每条作品最多拉多少条一级评论
-# CLI 拿不到自己作品的标题，作品名都由用户在网页上起（存在本机数据库里），代码里不预填任何人的作品
+# 用户在网页里起的作品名优先。浏览器读到的标题另外保存。
 SEED_LABELS = {}
 
 SCHEMA = """
@@ -150,7 +159,7 @@ CREATE TABLE IF NOT EXISTS search_cache (key TEXT PRIMARY KEY, ts INTEGER, data 
 CREATE TABLE IF NOT EXISTS cm_cache (vid TEXT PRIMARY KEY, ts INTEGER, data TEXT);
 """
 # 老库升级：只加列，不删不改。启动时自动补上。
-ADD_COLUMNS = [("comments", "uid", "TEXT")]
+ADD_COLUMNS = [("comments", "uid", "TEXT"), ("works", "source_title", "TEXT")]
 SEED_SNIPPETS = ["[耶]", "[爱心]", "[捂脸]", "[呲牙]", "感谢感谢", "哈哈哈"]
 
 
@@ -260,6 +269,8 @@ def run_cli(args, timeout):
         d = {"ok": False, "error": {"code": "NO_JSON", "message": tail or "命令没有输出"}}
     d["_secs"] = round(time.time() - t0, 1)
     err = d.get("error") or {}
+    if board_profile():
+        return d  # An optional transcript command cannot change the browser session's login state.
     if str(err.get("code") or "") == "AUTH_REQUIRED":
         STATE["auth_needed"] = True
         STATE["auth_error"] = err.get("message") or "需要重新扫码登录"
@@ -466,7 +477,10 @@ def load_cli_version():
         p = subprocess.run([CLI, "--version"], capture_output=True, timeout=15, stdin=subprocess.DEVNULL,
                            creationflags=NO_WINDOW)
         m = re.search(r"\d+\.\d+\.\d+[\w.\-]*", decode_out(p.stdout) or decode_out(p.stderr))
-        SYS["cli_version"] = m.group(0) if m else ""
+        version = m.group(0) if m else ""
+        if version != SYS["cli_version"]:
+            _official_missing.clear()
+        SYS["cli_version"] = version
     except Exception:  # noqa: BLE001
         pass
 
@@ -477,9 +491,79 @@ FORCE = set()
 FORCE_ITEMS = []
 ITEM_STATUS = {}
 WAKE = threading.Event()
+_official_missing = {}
+_browser_account = {}
+
+
+def board_profile():
+    return kv_get("opencli:last_profile") if CONN is not None and not DEMO else None
+
+
+def monitor_cli(args, user=False):
+    key = tuple(args[:2])
+    if board_profile():
+        return {"ok": False, "error": {"message": "此操作由 OpenCLI 浏览器接入处理。"}}
+    if key in _official_missing:
+        return _official_missing[key]
+    result = GATE.run(args, user=user)
+    if "unknown command" in err_text(result).lower():
+        _official_missing[key] = result
+    return result
+
+
+def missing_monitor_command(args):
+    return bool(board_profile()) or tuple(args) in _official_missing
+
+
+def browser_read(command_args, *, local_metrics=False, write=False):
+    profile = kv_get("opencli:last_profile")
+    if not profile:
+        entries = platform_bridge.profiles()["profiles"]
+        preferred = next((entry for entry in entries if entry["default"]), None)
+        if not preferred and len(entries) == 1:
+            preferred = entries[0]
+        if not preferred:
+            raise platform_bridge.BridgeError(503, "请在「平台接入」选择已登录抖音的桌面浏览器。")
+        profile = preferred["id"]
+    return platform_bridge.command(
+        [*platform_bridge.profile_args(profile), *command_args[:2], "-f", "json", *command_args[2:]],
+        platform="douyin", local_metrics=local_metrics, write=write,
+    )
+
+
+def metric_count(value):
+    if type(value) is int:
+        return max(value, 0)
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 15:
+        return int(value)
+    return None
+
+
+def browser_profile():
+    current = kv_get("opencli:last_profile")
+    if _browser_account.get("preferred") == current and time.monotonic() - _browser_account.get("ts", -60) < 40:
+        return _browser_account["data"]
+    rows = browser_read(["tzfilm-douyin", "profile"], local_metrics=True)
+    item = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+    data = {key: metric_count(item.get(key)) for key in ("followers", "following", "likes", "works")}
+    if data["followers"] is None:
+        raise platform_bridge.BridgeError(502, "抖音创作中心未返回粉丝数。")
+    data.update({key: item.get(key) or "" for key in ("nickname", "avatar", "signature")})
+    data["ts"] = int(time.time())
+    _browser_account.update(preferred=current, ts=time.monotonic(), data=data)
+    return data
 
 
 def task_auth():
+    if board_profile():
+        try:
+            browser_profile()
+        except platform_bridge.BridgeError as exc:
+            kv_set("auth", {"provider": "opencli", "logged_in": False, "message": str(exc)})
+            return False, str(exc)
+        STATE.update(auth_needed=False, auth_error="")
+        kv_set("auth", {"provider": "opencli", "logged_in": True})
+        return True, ""
     d = GATE.run(["auth", "status"])
     if not d.get("ok"):
         return False, err_text(d)
@@ -493,8 +577,16 @@ def task_auth():
 
 
 def task_profile():
-    d = GATE.run(["user", "profile"])
+    d = monitor_cli(["user", "profile"])
     if not biz_ok(d):
+        if missing_monitor_command(("user", "profile")):
+            try:
+                data = browser_profile()
+                cached = kv_get("profile") or {}
+                kv_set("profile", {**cached, **{key: value for key, value in data.items() if value is not None}})
+                return True, ""
+            except platform_bridge.BridgeError as error:
+                return False, str(error)
         return False, err_text(d)
     u = (body(d) or {}).get("UserInfo") or {}
     kv_set("profile", {
@@ -506,26 +598,58 @@ def task_profile():
 
 
 def task_followers():
-    d = GATE.run(["user", "follower-count"])
-    if not biz_ok(d):
+    d = monitor_cli(["user", "follower-count"])
+    if biz_ok(d):
+        n = metric_count((body(d) or {}).get("follower_count"))
+    elif missing_monitor_command(("user", "follower-count")):
+        try:
+            n = browser_profile()["followers"]
+        except platform_bridge.BridgeError as error:
+            return False, str(error)
+    else:
         return False, err_text(d)
-    n = (body(d) or {}).get("follower_count")
-    if not isinstance(n, int):
+    if n is None:
         return False, "粉丝数返回格式不对"
     x("INSERT OR REPLACE INTO followers(ts, count) VALUES(?, ?)", (int(time.time()), n))
     return True, ""
 
 
 def task_works():
-    d = GATE.run(["video", "list", "--count", "20"])
-    if not biz_ok(d):
-        return False, err_text(d)
-    ids = [str(i) for i in ((body(d) or {}).get("ItemIds") or [])]
-    for n, iid in enumerate(ids):
-        x("""INSERT INTO works(item_id, created, label, ord) VALUES(?,?,?,?)
-             ON CONFLICT(item_id) DO UPDATE SET ord=excluded.ord""", (iid, int(iid) >> 32, SEED_LABELS.get(iid), n))
-    if ids:
-        x(f"UPDATE works SET ord=999 WHERE item_id NOT IN ({','.join('?' * len(ids))})", ids)
+    profile = board_profile()
+    if profile:
+        result = api_opencli({"profile": profile, "platform": "douyin"})
+        return (False, result[1]["message"]) if isinstance(result, tuple) else (True, "")
+    records, cursor = {}, None
+    while True:
+        args = ["video", "list", "--count", "30"]
+        if cursor is not None:
+            args += ["--max-time", str(cursor)]
+        d = GATE.run(args)
+        if not biz_ok(d):
+            return False, err_text(d)
+        page = body(d) or {}
+        infos = {}
+        for work in page.get("AwemeList") or []:
+            info = work.get("ItemInfo") or {}
+            base = info.get("BaseInfo") or {}
+            infos[str(base.get("Id"))] = (base, info.get("StatisticsInfo") or {})
+        for raw in page.get("ItemIds") or []:
+            iid = str(raw)
+            if not iid.isdecimal() or iid in records:
+                continue
+            base, stats = infos.get(iid, ({}, {}))
+            records[iid] = (iid, base.get("CreateTime") or int(iid) >> 32, SEED_LABELS.get(iid),
+                            len(records), base.get("Desc") or base.get("ItemTitle"), stats.get("CommentCountI64"))
+        if not page.get("HasMore"):
+            break
+        nxt = metric_count(page.get("Cursor"))
+        if not nxt or (cursor is not None and nxt >= cursor):
+            return False, "抖音作品列表分页中断，保留上次完整记录。"
+        cursor = nxt
+    xmany("""INSERT INTO works(item_id,created,label,ord,source_title,total) VALUES(?,?,?,?,?,?)
+             ON CONFLICT(item_id) DO UPDATE SET ord=excluded.ord,created=excluded.created,
+             source_title=COALESCE(excluded.source_title,works.source_title),
+             total=COALESCE(excluded.total,works.total)""", records.values())
     return True, ""
 
 
@@ -543,7 +667,8 @@ def store_page(iid, cs, me, now):
         nick = u.get("nickname") or ""
         reps = c.get("reply_comment") or []
         rows.append((cid, iid, c.get("text") or "", int(c.get("digg_count") or 0), int(c.get("create_time") or 0),
-                     nick, first_url(u.get("avatar_thumb")), len(reps), now, 1 if (me and nick == me) else 0,
+                     nick, first_url(u.get("avatar_thumb")), max(len(reps), metric_count(c.get("reply_comment_total")) or 0),
+                     now, 1 if (me and nick == me) else 0,
                      str(u.get("sec_uid") or "")))
         for r in reps:
             if me and (r.get("user") or {}).get("nickname") == me:
@@ -554,7 +679,23 @@ def store_page(iid, cs, me, now):
                nick=excluded.nick, avatar=excluded.avatar,
                uid=COALESCE(NULLIF(excluded.uid, ''), comments.uid)""", rows)
     if mine:
-        xmany("INSERT OR IGNORE INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)", mine)
+        xmany("""INSERT INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)
+                 ON CONFLICT(parent_cid,text) DO UPDATE SET source='list',ts=excluded.ts""", mine)
+
+
+def comment_page(args, user=False):
+    d = monitor_cli(args, user=user)
+    if not missing_monitor_command(("comment", "list")):
+        return d
+    option = lambda flag, default: args[args.index(flag) + 1] if flag in args else default
+    try:
+        rows = browser_read(["tzfilm-douyin", "comments", "--limit", option("--page-size", "50"),
+                             "--cursor", option("--page-token", "0"), "--", option("--video-id", "")], local_metrics=True)
+        if not rows or not isinstance(rows[0].get("comments"), list):
+            raise platform_bridge.BridgeError(502, "抖音未返回可读取的评论列表。")
+        return {"ok": True, "data": rows[0]}
+    except platform_bridge.BridgeError as error:
+        return {"ok": False, "error": {"message": str(error)}}
 
 
 def refresh_comments(iid):
@@ -563,12 +704,16 @@ def refresh_comments(iid):
     now = int(time.time())
     cursor, fetched, total, err, first_ct = "0", 0, None, "", None
     while fetched < COMMENT_CAP:
-        d = GATE.run(["comment", "list", "--video-id", iid, "--page-size", "50", "--page-token", cursor])
-        if not biz_ok(d):
+        limit = str(min(50, COMMENT_CAP - fetched))
+        d = comment_page(["comment", "list", "--video-id", iid, "--page-size", limit, "--page-token", cursor])
+        if biz_ok(d):
+            b = body(d) or {}
+        else:
             err = err_text(d)
             break
-        b = body(d) or {}
-        total = b.get("total", total)
+        count = metric_count(b.get("total"))
+        if count is not None:
+            total = count
         cs = b.get("comments") or []
         store_page(iid, cs, me, now)
         for c in cs:
@@ -576,12 +721,12 @@ def refresh_comments(iid):
             if ct:
                 first_ct = ct if first_ct is None else min(first_ct, ct)
         fetched += len(cs)
-        nxt = str(b.get("cursor"))
-        if not b.get("has_more") or not cs or nxt == cursor:
+        nxt = str(b["cursor"]) if b.get("cursor") is not None else ""
+        if not b.get("has_more") or not cs or not nxt or nxt == cursor:
             break
         cursor = nxt
     if fetched or total is not None:
-        x("UPDATE works SET total=?, polled=? WHERE item_id=?", (total, now, iid))
+        x("UPDATE works SET total=COALESCE(?,total), polled=? WHERE item_id=?", (total, now, iid))
         if first_ct:
             x("""UPDATE works SET first_comment = CASE WHEN first_comment IS NULL OR first_comment > ? THEN ?
                  ELSE first_comment END WHERE item_id=?""", (first_ct, first_ct, iid))
@@ -621,9 +766,16 @@ def task_myreplies():
     now = int(time.time())
     end, got = now, 0
     for _ in range(3):
-        d = GATE.run(["history", "comment", "--start-time", str(now - 7 * 86400), "--end-time", str(end),
+        d = monitor_cli(["history", "comment", "--start-time", str(now - 7 * 86400), "--end-time", str(end),
                       "--count", "50"])
         if not biz_ok(d):
+            if missing_monitor_command(("history", "comment")):
+                # store_page imports the author's visible nested replies during
+                # the comment scan. Report its actual freshness for this source.
+                last = POLL["comments"]
+                if last.get("ok") and now - last.get("done", 0) < INTERVALS["comments"] * 2:
+                    return True, ""
+                return False, "等待作品评论同步后更新可见的作者回复。"
             return got > 0, err_text(d)
         b = body(d) or {}
         cs = b.get("comments") or []
@@ -646,12 +798,14 @@ def task_myreplies():
 
 def task_avatar():
     out = {"ts": int(time.time())}
-    d = GATE.run(["avatar", "biz", "list"])
+    d = monitor_cli(["avatar", "biz", "list"])
     if biz_ok(d):
         b = body(d) or {}
         out["biz"] = b.get("BizIdList") or []
         out["external"] = b.get("ExternalBizIdList") or []
     else:
+        if missing_monitor_command(("avatar", "biz")):
+            return False, "当前官方 CLI 未提供 AI 分身状态。"
         out["biz_err"] = err_text(d)
     d = GATE.run(["avatar", "profile", "get"])
     if biz_ok(d):
@@ -682,7 +836,7 @@ def run_task(name):
         log("任务出错", name, traceback.format_exc())
         note_error("后台刷新 · " + TASK_NAMES[name], err)
     last = time.time()
-    if not ok:  # 失败的 90 秒后再试，不等满一个周期
+    if not ok and not (err or "").startswith("当前官方 CLI 未提供"):  # 临时失败 90 秒后重试
         last = last - INTERVALS[name] + 90
         log("任务失败", TASK_NAMES[name], err)
     POLL[name].update(last=last, ok=ok, err=err or "", secs=round(time.time() - t0, 1), done=time.time())
@@ -704,7 +858,7 @@ def poller():
     log("后台刷新已启动")
     while True:
         try:
-            if time.time() - SYS["cli_checked"] > 6 * 3600:  # CLI 会自己升级，隔几小时看一眼版本号
+            if not board_profile() and time.time() - SYS["cli_checked"] > 6 * 3600:
                 load_cli_version()
             pulse_daily()
             for name in TASK_ORDER:
@@ -853,7 +1007,7 @@ def follower_series():
         elif ts // 3600 != last_hour:
             out.append([ts, c])
             last_hour = ts // 3600
-    return out[-6000:], rows
+    return out, rows
 
 
 def follower_daily(rows):
@@ -889,7 +1043,8 @@ def sys_info():
     hist = [dict(r) for r in q(f"""SELECT day, SUM(n) AS n, SUM(fail) AS fail FROM cli_calls WHERE cmd NOT IN ({marks})
                                   GROUP BY day ORDER BY day DESC LIMIT 7""", LOCAL_CMDS)]
     errs = [dict(r) for r in q("SELECT ts, src, msg, n FROM errors ORDER BY ts DESC, id DESC LIMIT 8")]
-    return {"cli_version": SYS["cli_version"], "started": STARTED, "calls_today": sum(c["n"] for c in calls),
+    return {"provider": "opencli" if board_profile() else "official",
+            "cli_version": SYS["cli_version"], "started": STARTED, "calls_today": sum(c["n"] for c in calls),
             "fails_today": sum(c["fail"] for c in calls), "calls": calls[:8], "history": hist, "errors": errs}
 
 
@@ -899,21 +1054,30 @@ def api_state(_qs):
     series, rows = follower_series()
     cur = rows[-1][1] if rows else prof.get("followers")
     base24 = next(((t, c) for t, c in rows if t >= now - 86400), None)
+    if rows and base24 == rows[-1]:
+        base24 = None  # 第一笔读数还没有可比较的基准
     midnight = int(time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1)))
     before = [c for t, c in rows if t < midnight]
-    today0 = before[-1] if before else next((c for t, c in rows if t >= midnight), None)
+    today0 = before[-1] if before else next((c for t, c in rows[:-1] if t >= midnight), None)
     data, recent = analyze(), set(recent_items())
+    profile = kv_get("opencli:last_profile") if not DEMO else None
+    archive = (kv_get(f"opencli:{profile}:douyin") or {}).get("items", []) if profile else []
+    metrics = {r["aweme_id"]: r for r in archive if r.get("aweme_id")}
     works = []
-    for w in q("SELECT * FROM works ORDER BY ord ASC, created DESC LIMIT 20"):
+    for w in q("SELECT * FROM works ORDER BY ord ASC, created DESC"):
         items = data.get(w["item_id"], []) if w["polled"] else []
         open_q = [i for i in items if i["is_q"] and not i["my_reply"] and not i["batchy"]]
         totals = [[r["ts"], r["total"]] for r in
                   q("SELECT ts, total FROM comment_totals WHERE item_id=? ORDER BY ts DESC LIMIT 60", (w["item_id"],))][::-1]
         b = q1("SELECT ts, total FROM comment_totals WHERE item_id=? AND ts>=? ORDER BY ts ASC LIMIT 1",
                (w["item_id"], now - 86400))
-        grow = {"d": w["total"] - b["total"], "span": now - b["ts"]} if (b and w["total"] is not None) else None
-        works.append({"item_id": w["item_id"], "label": w["label"], "created": w["created"],
-                      "published": w["first_comment"] or w["created"], "total": w["total"], "polled": w["polled"],
+        grow = ({"d": w["total"] - b["total"], "span": now - b["ts"]}
+                if b and totals and b["ts"] < totals[-1][0] and w["total"] is not None else None)
+        stats = metrics.get(w["item_id"], {})
+        works.append({"item_id": w["item_id"], "label": w["label"], "source_title": w["source_title"] or stats.get("title"),
+                      "metrics": {k: stats.get(k) for k in ("play_count", "digg_count", "collect_count", "share_count")} if stats else None,
+                      "created": w["created"],
+                      "published": w["created"], "total": w["total"], "polled": w["polled"],
                       "stored": len(items), "new": sum(1 for i in items if i["is_new"] and not i["is_me"]),
                       "unanswered": len(open_q), "new_q": sum(1 for i in open_q if i["is_new"]),
                       "today": sum(1 for i in items if i["ctime"] >= midnight and not i["is_me"]),
@@ -939,7 +1103,7 @@ def api_state(_qs):
                       "since": rows[0][0] if rows else None, "series": series, "daily": follower_daily(rows)},
         "works": works, "followups": fol, "sent": sent,
         "poll": {"busy": GATE.current, "last_any": max(done_times) if any(done_times) else 0,
-                 "tasks": {n: {"name": TASK_NAMES[n], "last": POLL[n].get("done") or 0, "ok": POLL[n]["ok"],
+                 "tasks": {n: {"name": "作品下可见的作者回复" if n == "myreplies" and missing_monitor_command(("history", "comment")) else TASK_NAMES[n], "last": POLL[n].get("done") or 0, "ok": POLL[n]["ok"],
                                "err": POLL[n]["err"], "every": INTERVALS[n]} for n in TASK_ORDER}},
         "recent_n": RECENT_WORKS,
         "snippets": [dict(r) for r in q("SELECT id, text, uses FROM snippets ORDER BY uses DESC, id ASC LIMIT 60")],
@@ -1072,7 +1236,14 @@ def verify_reply(sid, iid, cid, text):
 
     for wait in (6, 25):
         time.sleep(wait)
-        d = GATE.run(["comment", "reply-list", "--video-id", iid, "--comment-id", cid, "--page-size", "20"])
+        d = monitor_cli(["comment", "reply-list", "--video-id", iid, "--comment-id", cid, "--page-size", "20"])
+        if missing_monitor_command(("comment", "reply-list")):
+            refresh_comments(iid)
+            if q1("""SELECT 1 FROM my_replies r JOIN sent s ON s.id=?
+                     WHERE r.parent_cid=? AND r.text=? AND r.source='list' AND r.ts>=s.ts-5""", (sid, cid, text)):
+                x("UPDATE sent SET status='verified' WHERE id=?", (sid,))
+                return
+            continue
         if not biz_ok(d):
             continue
         b = body(d) or {}
@@ -1090,7 +1261,7 @@ def api_reply(b):
     text = (b.get("text") or "").strip()
     if not (iid.isdigit() and cid.isdigit()):
         return 400, {"message": "参数不对"}
-    if not b.get("confirmed"):
+    if b.get("confirmed") is not True:
         return 400, {"message": "要先在网页里确认"}
     if not text:
         return 400, {"message": "回复内容是空的"}
@@ -1101,25 +1272,69 @@ def api_reply(b):
         if q1("""SELECT id FROM sent WHERE cid=? AND text=? AND ts>? AND status IN ('submitted','verified','unknown')""",
               (cid, text, now - 86400)):
             return 409, {"message": "这条回复刚发过，没有重复发送"}
-        d = GATE.run(["comment", "reply", "--video-id", iid, "--comment-id", cid, f"--text={text}", "--yes"], user=True)
+        d = monitor_cli(["comment", "reply", "--video-id", iid, "--comment-id", cid, f"--text={text}", "--yes"], user=True)
+        sid = None
         code = str((d.get("error") or {}).get("code") or "")
-        if biz_ok(d):
+        if missing_monitor_command(("comment", "reply")):
+            row = q1("SELECT nick,text,ctime FROM comments WHERE item_id=? AND cid=?", (iid, cid))
+            if not row:
+                return 400, {"message": "未找到这条作品的评论，请刷新后重选。"}
+            sid = x("INSERT INTO sent(ts,item_id,cid,text,status,detail) VALUES(?,?,?,?,'unknown',?)",
+                    (now, iid, cid, text, "等待创作者中心回执"))
+            try:
+                receipt = browser_read(["tzfilm-douyin", "reply", "--", iid, row["nick"], row["text"],
+                                        str(row["ctime"]), text], local_metrics=True, write=True)
+                result = receipt[0] if isinstance(receipt, list) and receipt and isinstance(receipt[0], dict) else {}
+                status = result.get("status")
+                if status not in ("submitted", "failed", "unknown"):
+                    status = "unknown"
+                msg = result.get("message") or "回复结果未确认，请先到评论管理中核对。"
+            except platform_bridge.BridgeError as error:
+                status, msg = ("unknown" if error.status >= 500 else "failed"), str(error)
+        elif biz_ok(d):
             status, msg = "submitted", "已提交，正在核对有没有挂上"
         elif code in ("WRITE_OUTCOME_UNKNOWN", "LOCAL_TIMEOUT", "REQUEST_TIMEOUT", "REQUEST_CANCELED"):
             status, msg = "unknown", "结果没确认，可能已经发出去了。先别重发，过一会儿刷新评论看看"
         else:
             status, msg = "failed", "没发出去：" + err_text(d)
-        sid = x("INSERT INTO sent(ts,item_id,cid,text,status,detail) VALUES(?,?,?,?,?,?)",
-                (now, iid, cid, text, status, "" if status == "submitted" else err_text(d)))
+        detail = "" if status == "submitted" else msg
+        if sid is not None:
+            x("UPDATE sent SET status=?,detail=? WHERE id=?", (status, detail, sid))
+        else:
+            sid = x("INSERT INTO sent(ts,item_id,cid,text,status,detail) VALUES(?,?,?,?,?,?)",
+                    (now, iid, cid, text, status, detail))
     log("回复", status, iid, cid)
     if status == "submitted":
         x("INSERT OR IGNORE INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)",
           (cid, text, now, iid, "sent"))
+    if status in ("submitted", "unknown"):
         threading.Thread(target=verify_reply, args=(sid, iid, cid, text), daemon=True).start()
     return {"status": status, "message": msg}
 
 
 SEARCH_KINDS = {"video", "all", "image-text", "users"}
+
+
+def analysis_cli(args):
+    if args[0] != "search":
+        return GATE.run(args, user=True)
+    result = monitor_cli(args, user=True)
+    if not missing_monitor_command(tuple(args[:2])):
+        return result
+    options = {}
+    values = iter(args[2:])
+    for arg in values:
+        name, separator, value = arg.partition("=")
+        options[name] = value if separator else next(values)
+    try:
+        pages = browser_read(["tzfilm-douyin", "search", "--", options["--keyword"], args[1],
+                              options.get("--sort-type", "0"), options.get("--publish-time", "0"),
+                              options.get("--cursor", "0"), options.get("--count", "12")], local_metrics=True)
+        if not pages or not isinstance(pages[0], dict):
+            raise platform_bridge.BridgeError(502, "抖音搜索未返回可读结果。")
+        return {"ok": True, "data": {"result": {"data": pages[0]}}}
+    except platform_bridge.BridgeError as error:
+        return {"ok": False, "error": {"message": str(error)}}
 
 
 def share_link(iid):
@@ -1141,10 +1356,10 @@ def norm_search(kind, b):
             if not isinstance(a, dict):
                 continue
             iid, vid, au = str(a.get("aweme_id") or ""), a.get("video") or {}, a.get("author") or {}
-            out.append({"kind": "video", "id": iid, "title": a.get("desc") or "", "author": au.get("nickname") or "",
+            out.append({"kind": "note" if "/note/" in (a.get("link") or "") else "video", "id": iid, "title": a.get("desc") or "", "author": au.get("nickname") or "",
                         "avatar": first_url(au.get("avatar_thumb")), "cover": first_url(vid.get("cover")),
                         "likes": (a.get("statistics") or {}).get("digg_count"), "duration": vid.get("duration"),
-                        "ctime": a.get("create_time"), "link": share_link(iid)})
+                        "ctime": a.get("create_time"), "link": a.get("link") or share_link(iid)})
     elif kind == "image-text":
         for v in b.get("data") or []:
             iid = str(v.get("item_id") or "")
@@ -1177,7 +1392,7 @@ def api_search(qs):
         args += ["--cursor", cursor]
     if sid:
         args += [f"--search-id={sid}"]
-    d = GATE.run(args, user=True)
+    d = analysis_cli(args)
     if not biz_ok(d):
         return 502, {"message": "搜索失败：" + err_text(d)}
     b = body(d) or {}
@@ -1220,7 +1435,7 @@ def api_videocomments(qs):
         return 400, {"message": "参数不对"}
     if DEMO:
         return demo_videocomments(iid)
-    d = GATE.run(["comment", "list", "--video-id", iid, "--page-size", "50"], user=True)
+    d = comment_page(["comment", "list", "--video-id", iid, "--page-size", "50"], user=True)
     if not biz_ok(d):
         return 502, {"message": "拿评论失败：" + err_text(d)}
     b = body(d) or {}
@@ -1231,12 +1446,16 @@ def api_videocomments(qs):
 
 
 def api_avatar(_qs):
+    if not DEMO and missing_monitor_command(("avatar", "biz")):
+        return {"unavailable": "当前安装的官方抖音 CLI 未开放分身状态和音色。可在抖音创作者中心打开「AI 分身」。"}
     return kv_get("avatar") or {}
 
 
 def api_voice_preview(_b):
     if DEMO:
         return demo_block("没有试听音频（不会去调抖音接口）")
+    if missing_monitor_command(("avatar", "biz")):
+        return 409, {"message": "当前抖音 CLI 未开放分身音色试听。"}
     d = GATE.run(["avatar", "voice", "preview"], user=True)
     if not biz_ok(d):
         return 502, {"message": "试听失败：" + err_text(d)}
@@ -1551,6 +1770,10 @@ def vc_meta(vid, given=None):
     g = given or {}
     idea = q1("SELECT title, author, link, likes FROM ideas WHERE vid=?", (vid,))
     old = vc_latest(vid)
+    work = q1("SELECT label,source_title FROM works WHERE item_id=?", (vid,))
+    if work:
+        g = dict(g)
+        g["title"] = g.get("title") or work["label"] or work["source_title"]
     pick = lambda k: g.get(k) or (idea[k] if idea and idea[k] else None) or (old[k] if old and old[k] else None)  # noqa: E731
     return {"title": " ".join(str(pick("title") or "").split())[:300], "author": str(pick("author") or "")[:60],
             "link": https_only(pick("link")) or f"https://www.douyin.com/video/{vid}", "likes": to_int(pick("likes"))}
@@ -1563,7 +1786,7 @@ def vc_fetch(vid, meta):
     try:
         while len(got) < VC_CAP and job["page"] < VC_CAP // 50:   # 最多翻 6 页，哪怕中间有重复的也不多拉
             job.update(state="running", page=job["page"] + 1)
-            d = GATE.run(["comment", "list", "--video-id", vid, "--page-size", "50", "--page-token", cursor], user=True)
+            d = comment_page(["comment", "list", "--video-id", vid, "--page-size", "50", "--page-token", cursor], user=True)
             if not biz_ok(d):
                 if not got:
                     raise RuntimeError(err_text(d) or "没拿到评论")
@@ -2056,6 +2279,11 @@ def api_setup(_qs):
     global CLI
     if DEMO:
         return demo_setup()
+    if board_profile():
+        auth = kv_get("auth") or {}
+        return {"provider": "opencli", "done": True, "steps": {"cli": True,
+                "login": auth.get("provider") == "opencli" and auth.get("logged_in") is True,
+                "key": bool(ai_key()[0]), "positioning": bool(settings_get()["positioning"].strip())}}
     was = os.path.isfile(CLI)
     if not was:
         CLI = find_cli()
@@ -2124,7 +2352,8 @@ def ai_chat(messages, max_tokens, json_mode=True, role="fast"):
         return None, "还没设置 DeepSeek 的 key，先到「设置」里填"
     think = role == "deep" and settings_get()["deep_thinking"]
     limit = AI_TIMEOUT if role == "fast" else AI_TIMEOUT_DEEP
-    payload = {"model": ai_model(role), "messages": messages, "max_tokens": max_tokens, "stream": False,
+    # Thinking tokens and the JSON answer share the same completion allowance.
+    payload = {"model": ai_model(role), "messages": messages, "max_tokens": max_tokens + (8192 if think else 0), "stream": False,
                "thinking": {"type": "enabled" if think else "disabled"}}
     if not think:
         payload["temperature"] = 0.3
@@ -2398,7 +2627,7 @@ class Task:
 
     def public(self):
         return {"id": self.id, "kind": self.kind, "kind_name": AN_KINDS[self.kind], "state": self.state, "step": self.step,
-                "steps": self.steps, "label": self.label, "cli_calls": self.cli_calls, "ai_calls": self.ai_calls,
+                "steps": self.steps, "label": self.label, "params": self.params, "cli_calls": self.cli_calls, "ai_calls": self.ai_calls,
                 "prompt_tokens": self.pt, "completion_tokens": self.ct, "cost": None if self.unpriced else round(self.cost, 5)}
 
     def save(self, **extra):
@@ -2420,7 +2649,7 @@ class Task:
             raise Cancelled()
         if DEMO:   # 演示里数据都在预置的缓存里，走到这儿说明缓存没接住：宁可这一步报错，也不去调 CLI
             raise RuntimeError("演示模式不调抖音接口：预置的演示数据里没有这一份")
-        d = GATE.run(args, user=True)
+        d = comment_page(args, user=True) if args[:2] == ["comment", "list"] else analysis_cli(args)
         self.cli_calls += 1
         return d
 
@@ -2539,6 +2768,11 @@ def an_params(kind, b):
             return None, "一次最多对比 5 条"
         return {"vids": vids}, None
     if kind == "mine":
+        if p.get("platform") == "xiaohongshu":
+            profile = kv_get("opencli:last_profile")
+            if not profile or not xhs_catalog(profile):
+                return None, "请先读取小红书笔记。"
+            return {"platform": "xiaohongshu", "profile": profile, "local_only": p.get("local_only") is True}, None
         return {}, None
     if kind == "pulse":
         return {"keywords": settings_get()["basket"]}, None
@@ -2551,6 +2785,8 @@ def est_tokens(chars_in, out):
 
 def an_estimate(kind, p):
     """开跑前估一下：要调几次抖音接口、几次 AI、大概多少 token 和钱。能用缓存的不算。"""
+    if kind == "mine" and p.get("local_only"):
+        return {"cli": 0, "ai": 0, "tokens": 0, "cost": 0, "has_ai": False, "notes": ["使用本机已同步的小红书评论。"]}
     has_ai = bool(ai_key()[0])
     cli = fast = deep = tin = tout = 0
     notes = []
@@ -2597,12 +2833,15 @@ def an_estimate(kind, p):
     elif kind == "mine":
         deep = 1
         tin, tout = 14000, 3000
-        notes += ["只用本机已经存下的评论、回复、粉丝曲线，不调抖音接口",
-                  "抖音 CLI 拿不到自己作品的播放和点赞，报告里不会出现这两项"]
+        notes += ["用小红书笔记下已同步的评论和作者回复分析观众。" if p.get("platform") == "xiaohongshu" else
+                  "用本机已同步的作品评论、作者回复和粉丝曲线分析观众。播放和点赞可在账号数据页查看。"]
     if not has_ai:
         notes.append("还没填 DeepSeek 的 key：这次只做本机统计，没有 AI 归纳和选题建议。填了 key 再跑一次会补上（数据走缓存，不重复拉）")
         return {"cli": cli, "ai": 0, "tokens": 0, "cost": 0, "has_ai": False, "notes": notes}
     s = settings_get()
+    if s["deep_thinking"] and deep:
+        tout += 8192 * deep
+        notes.append("已为深度思考预留每次最多 8192 个推理 token，按实际用量计费。")
     tin_fast, out_fast = fast * 2400, fast * 350
     tin_deep = tin - tin_fast
     c1 = ai_cost(s["model_fast"], {"prompt": int(tin_fast * 0.6), "completion": out_fast, "cache": 0}, now) if fast else 0
@@ -2686,6 +2925,9 @@ def api_an_reports(qs):
     kind = qs.get("kind", "")
     rows = q("SELECT * FROM an_reports WHERE kind=? ORDER BY ts DESC, id DESC LIMIT 40", (kind,)) if kind in AN_KINDS else \
         q("SELECT * FROM an_reports ORDER BY ts DESC, id DESC LIMIT 40")
+    if kind == "mine":
+        scope = "小红书:" + str(kv_get("opencli:last_profile")) if qs.get("platform") == "xiaohongshu" else "账号"
+        rows = q("SELECT * FROM an_reports WHERE kind=? AND key=? ORDER BY ts DESC, id DESC LIMIT 40", (kind, scope))
     return {"reports": [report_head(r) for r in rows]}
 
 
@@ -2755,8 +2997,9 @@ def api_an_report_export(qs):
     d = json.loads(r["data"])
     stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["ts"]))
     title = show_title(r["title"])
+    platform_name = "小红书" if json.loads(r["params"] or "{}").get("platform") == "xiaohongshu" else "抖音"
     head = [f"# {title}", "", f"- 类型：{AN_KINDS.get(r['kind'], r['kind'])}", f"- 生成时间：{stamp}",
-            f"- 这次用了：抖音接口 {r['cli_calls']} 次，AI {r['ai_calls']} 次"
+            f"- 这次用了：{platform_name}接口 {r['cli_calls']} 次，AI {r['ai_calls']} 次"
             + (f"（{r['models']}，{r['prompt_tokens']} + {r['completion_tokens']} tokens"
                + (f"，约 ¥{r['cost']:.3f}" if r["cost"] is not None else "") + "）" if r["ai_calls"] else ""),
             "- 标了「AI 归纳」的部分是 DeepSeek 写的，其余数字是本机数出来的", ""]
@@ -3319,12 +3562,60 @@ MINE_SYSTEM = AI_GUARD + """
 要求：faq 给 3 到 8 个，n 是你估计的大概人数，examples 填对应的提问编号。回复草稿不要替他承诺做不到的事，不要留联系方式；凡是你没法从给你的材料里确认的事实（价格、额度、规则、入口、时间、功能），不要自己编，写成【待核实：要补什么】让他自己填。next 给 3 到 5 个，结合博主的定位，用「你」称呼博主。"""
 
 
+def xhs_audience(profile):
+    works, groups, own = [], {}, []
+    people = {}
+    for w in xhs_catalog(profile):
+        snap = xhs_snapshot(profile, w["id"])
+        if not snap.get("synced_at"):
+            continue
+        iid = w["id"]
+        works.append({"item_id": iid, "label": w["title"], "source_title": w["title"]})
+        rows = snap["rows"]
+        replied = {}
+        for pos, r in enumerate(rows):
+            if not r["is_me"] or not r.get("parent"):
+                continue
+            mention = re.match(r"^回复\s*(.+?)\s*[:：]", r["text"])
+            if mention:
+                targets = [prev for prev in rows[:pos] if prev["nick"] == mention[1].strip()
+                           and (prev["cid"] == r["parent"] or prev["parent"] == r["parent"])]
+                if len(targets) == 1:
+                    replied[targets[0]["cid"]] = r["text"]
+            else:
+                replied[r["parent"]] = r["text"]
+        items = []
+        for r in rows:
+            if r.get("automated"):
+                continue
+            if r["is_me"]:
+                own.append(r["text"])
+            elif r.get("uid"):
+                people.setdefault(r["uid"], set()).add(iid)
+            items.append({**r, "ctime": 0, "avatar": "", "item_id": iid, "first_seen": 0})
+        classified = classify(items, 0, replied, set())
+        for c in classified:
+            c["_who"] = c["_uid"]
+            # The web page gives a day, so minute-level burst detection is unavailable.
+            c["batchy"] = False
+        groups[iid] = classified
+    for items in groups.values():
+        for c in items:
+            c["fan"] = len(people.get(c["_who"], set())) >= 2
+    return works, groups, own[:20]
+
+
 def run_mine(task):
-    has_ai = bool(ai_key()[0])
+    local_only = task.params.get("local_only") is True
+    has_ai = not local_only and bool(ai_key()[0])
     task.steps = 2 if has_ai else 1
     task.at(1, "整理本机存下的评论和粉丝数据")
-    data = analyze()
-    works = [w for w in q("SELECT * FROM works WHERE polled IS NOT NULL ORDER BY ord ASC, created DESC")]
+    xhs = task.params.get("platform") == "xiaohongshu"
+    if xhs:
+        works, data, mine = xhs_audience(task.params["profile"])
+    else:
+        data = analyze()
+        works = q("SELECT * FROM works WHERE polled IS NOT NULL ORDER BY ord ASC, created DESC")
     if not works or not any(data.get(w["item_id"]) for w in works):
         raise RuntimeError("本机还没有存下评论。先让看板开一会儿，等它把最近作品的评论拉下来")
     rows, qlist, per, groups = [], [], [], {"商单": [], "自己选题": []}
@@ -3333,7 +3624,7 @@ def run_mine(task):
         if not pool:
             continue
         pool.sort(key=lambda c: (-c["digg"], -c["ctime"]))
-        name = w["label"] or "未命名作品"
+        name = w["label"] or w["source_title"] or "未命名作品"
         qs = [c for c in pool if c["is_q"]]
         doubt = sum(1 for c in pool if "质疑和吐槽" in c["topics"])
         topics = Counter(t for c in pool for t in c["topics"]).most_common(3)
@@ -3344,7 +3635,7 @@ def run_mine(task):
         rows.append({"name": name, "n": len(pool), "share": 0, "sub": f"提问 {len(qs)} 条，其中 {st['open']} 条没回"
                      + (("，最集中：" + "、".join(f"{t} {n}" for t, n in topics)) if topics else "")})
         qlist += [(c, w["item_id"], name) for c in qs]
-    mx = max(r["n"] for r in rows)
+    mx = max((r["n"] for r in rows), default=1)
     for r in rows:
         r["share"] = round(r["n"] * 100 / mx)
     qlist.sort(key=lambda t: (bool(t[0]["my_reply"]), -t[0]["digg"]))
@@ -3362,25 +3653,34 @@ def run_mine(task):
                              f"质疑和吐槽占 {round(sum(s['doubt'] for s in ss) * 100 / n)}%"})
     if len(cmp_rows) == 2:
         blocks.append({"t": "items", "title": "商单和自己选题的评论反馈", "items": cmp_rows, "note": "这几个比例是数出来的；作品太少的时候只能看个大概。"})
-    daily = follower_daily([(r["ts"], r["count"]) for r in q("SELECT ts, count FROM followers ORDER BY ts")])
+    daily = [] if xhs else follower_daily([(r["ts"], r["count"]) for r in q("SELECT ts, count FROM followers ORDER BY ts")])
     if len(daily) < 7:
         growth = f"粉丝数是从看板第一次运行开始记的，现在只攒了 {len(daily)} 天，还看不出涨粉和发片的关系。攒够一两周再看。"
     else:
         best = max(daily, key=lambda d: d["delta"])
-        growth = (f"最近 {len(daily)} 天里，涨得最多的是 {best['day']}（{best['delta']:+d}）。"
-                  "作品的发布日期是按最早一条评论估的，对照着看个大概。")
-    blocks.append({"t": "items", "title": "粉丝增长和发片的关系", "items": [{"title": growth}] + [
-        {"title": f"{d['day']}", "meta": f"{d['delta']:+d}"} for d in (daily[-7:] if len(daily) >= 7 else [])]})
+        growth = f"最近 {len(daily)} 天里，涨得最多的是 {best['day']}（{best['delta']:+d}）。"
+    if not xhs:
+        blocks.append({"t": "items", "title": "粉丝增长和发片的关系", "items": [{"title": growth}] + [
+            {"title": f"{d['day']}", "meta": f"{d['delta']:+d}"} for d in (daily[-7:] if len(daily) >= 7 else [])]})
     if has_ai:
         task.at(2, "让 AI 归纳观众和常见问题")
-        mine = [r["text"] for r in q("SELECT text FROM my_replies ORDER BY ts DESC LIMIT 20")]
-        user = (me_context() + "\n\n各作品的评论：\n" + "\n".join(
-            f"【{s['name']}】有内容的评论 {s['n']} 条，提问 {s['q']} 条；主题：" + "、".join(f"{t} {n}" for t, n in s["topics"])
-            + "\n" + "\n".join(f"  [{c['digg']}] {safe_text(c['text'], 120)}" for c in s["top"]) for s in per)
+        if not xhs:
+            mine = [r["text"] for r in q("SELECT text FROM my_replies ORDER BY ts DESC LIMIT 20")]
+        context = me_context().replace("抖音", "小红书") if xhs else me_context()
+        user = (context + "\n\n各作品的评论：\n" + "\n".join(
+            f"【{safe_text(s['name'], 70)}】有内容的评论 {s['n']} 条，提问 {s['q']} 条；主题：" + "、".join(f"{t} {n}" for t, n in s["topics"])
+            + "\n" + "\n".join(f"  [{c['digg']}] {safe_text(c['text'], 120)}" for c in s["top"][:max(1, 48 // len(per))]) for s in per)
             + "\n\n观众的提问（编号｜作品｜[点赞] 正文｜是否已回）：\n" + "\n".join(
-                f"{i}｜{nm}｜[{c['digg']}] {safe_text(c['text'], 120)}｜{'已回' if c['my_reply'] else '没回'}" for i, (c, _iid, nm) in enumerate(qlist, 1))
+                f"{i}｜{safe_text(nm, 50)}｜[{c['digg']}] {safe_text(c['text'], 120)}｜{'已回' if c['my_reply'] else '没回'}" for i, (c, _iid, nm) in enumerate(qlist, 1))
             + "\n\n他自己回过的话（学语气用）：\n" + "\n".join("  " + safe_text(t, 80) for t in mine) + "\n\n请输出 json。")
-        o = task.ai([{"role": "system", "content": MINE_SYSTEM}, {"role": "user", "content": user}], 3200, "deep")
+        try:
+            prompt = MINE_SYSTEM.replace("抖音", "小红书") if xhs else MINE_SYSTEM
+            o = task.ai([{"role": "system", "content": prompt}, {"role": "user", "content": user}], 3200, "deep")
+        except Cancelled:
+            raise
+        except RuntimeError as error:
+            blocks.append({"t": "note", "text": "本次已完成本机统计。AI 归纳未完成：" + str(error)})
+            o = {}
         if cut(o.get("portrait"), 400):
             blocks.insert(0, {"t": "lead", "ai": True, "title": "观众画像", "text": cut(o.get("portrait"), 400)})
         if strs(o.get("wants"), 5):
@@ -3408,8 +3708,18 @@ def run_mine(task):
     else:
         if qlist:
             blocks.append({"t": "quotes", "title": "还没回的高赞提问", "items": [{"text": c["text"], "digg": c["digg"]} for c, _i, _n in qlist if not c["my_reply"]][:10]})
-        blocks.append(no_ai_note())
-    blocks.append({"t": "note", "text": "只用了本机已经存下的数据：最近几条作品的评论、你的回复、粉丝曲线、你起的作品名。抖音 CLI 拿不到自己作品的播放和点赞，所以这份报告里没有这两项，也没有据此下任何结论。"})
+        if xhs:
+            ranked = sorted(per, key=lambda stat: -stat["q"])
+            top = [{"title": stat["name"], "text": f"{stat['n']} 条观众评论中有 {stat['q']} 条提问"} for stat in ranked[:5] if stat["q"]]
+            if top:
+                blocks.append({"t": "items", "title": "提问集中的笔记", "items": top})
+        if not local_only:
+            blocks.append(no_ai_note())
+    blocks.append({"t": "note", "text": f"本次统计覆盖 {len(works)} 条已同步评论的作品。观众画像依据评论内容和互动记录。播放和点赞可在账号数据页查看。"})
+    if xhs:
+        blocks[-1]["text"] = f"已核对 {len(works)} 篇小红书笔记。观众样本已排除作者自己的评论、平台标注的 AI 回复和纯表情。"
+        blocks[next(i for i, b in enumerate(blocks) if b["t"] == "bars")]["note"] = "统计观众留下的有文字内容的评论及楼中楼。"
+        return "小红书 · 我的观众：" + time.strftime("%m-%d %H:%M"), "小红书:" + task.params["profile"], blocks, {}
     return AN_KINDS["mine"] + "：" + time.strftime("%m-%d %H:%M"), "账号", blocks, {}
 
 
@@ -3420,7 +3730,7 @@ def api_brief(_qs):
     """首页「今日简报」：每类分析最近一份报告的要点 + 手上的待办。"""
     out = []
     for kind in AN_KINDS:
-        r = q1("SELECT * FROM an_reports WHERE kind=? ORDER BY ts DESC, id DESC LIMIT 1", (kind,))
+        r = q1("SELECT * FROM an_reports WHERE kind=? AND key NOT LIKE '小红书:%' ORDER BY ts DESC, id DESC LIMIT 1", (kind,))
         if not r:
             out.append({"kind": kind, "kind_name": AN_KINDS[kind], "report": None})
             continue
@@ -4278,14 +4588,249 @@ def demo_cleanup():
     shutil.rmtree(path, ignore_errors=True)
 
 
-GET_ROUTES = {"/api/state": api_state, "/api/comments": api_comments, "/api/search": api_search,
+PLATFORM_SNAPSHOTS = ("douyin", "xiaohongshu")
+XHS_SYNC_LOCK = threading.Lock()
+XHS_REPLY_LOCK = threading.Lock()
+
+
+def xhs_catalog(profile):
+    return (kv_get(f"opencli:{profile}:xiaohongshu") or {}).get("items", [])
+
+
+def xhs_snapshot(profile, iid):
+    return kv_get(f"xhs:comments:{profile}:{iid}") or {}
+
+
+def xhs_command(profile, action, iid, *extra):
+    rows = platform_bridge.command([*platform_bridge.profile_args(profile), "tzfilm-xiaohongshu", action,
+                                    "--id", iid, *extra, "-f", "json"], timeout=90,
+                                   platform="xiaohongshu", write=action == "reply")
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise platform_bridge.BridgeError(502, "小红书返回的数据无法核对。")
+    return rows[0]
+
+
+def xhs_sync(profile):
+    state_key = f"xhs:sync:{profile}"
+    state = {"done": 0, "errors": {}, "started": int(time.time())}
+    try:
+        key = f"opencli:{profile}:xiaohongshu"
+        archive = kv_get(key) or {}
+        if not archive or time.time() - archive.get("synced_at", 0) > 300:
+            try:
+                archive = platform_bridge.read_items({"profile": profile, "platform": "xiaohongshu"})
+                kv_set(key, {**archive, "synced_at": int(time.time())})
+            except platform_bridge.BridgeError:
+                if not archive:
+                    raise
+                state["catalog_cached"] = True
+        works = archive["items"]
+        state["total"] = len(works)
+        kv_set(state_key, state)
+        # Zero comes from the creator's own note counters. Open each nonzero discussion to its end.
+        pending = []
+        for w in works:
+            if str(w.get("comments")) == "0" and not state.get("catalog_cached"):
+                kv_set(f"xhs:comments:{profile}:{w['id']}", {"rows": [], "total": 0, "synced_at": int(time.time())})
+                state["done"] += 1
+            else:
+                pending.append(w["id"])
+        kv_set(state_key, state)
+        for start in range(0, len(pending), 5):
+            ids = pending[start:start + 5]
+            args = [*platform_bridge.profile_args(profile), "tzfilm-xiaohongshu", "comments-group",
+                    "--ids", ",".join(ids), "-f", "json"]
+            batch = platform_bridge.command(args, timeout=260, platform="xiaohongshu")
+            if not isinstance(batch, list):
+                raise ValueError("小红书返回的评论格式有误。")
+            by_id = {d.get("id"): d for d in batch if isinstance(d, dict)}
+            for iid in ids:
+                data = by_id.get(iid, {})
+                if data.get("error") or not isinstance(data.get("rows"), list):
+                    state["errors"][iid] = data.get("error") or "这篇笔记未完成。"
+                    continue
+                kv_set(f"xhs:comments:{profile}:{iid}", {**data, "synced_at": int(time.time())})
+                state["done"] += 1
+            kv_set(state_key, state)
+            if any("要求验证" in msg for msg in state["errors"].values()):
+                break
+    except Exception as exc:
+        state["error"] = str(exc)[:180]
+    finally:
+        state["finished"] = int(time.time())
+        kv_set(state_key, state)
+        XHS_SYNC_LOCK.release()
+
+
+def api_xhs_sync(_body):
+    profile = kv_get("opencli:last_profile")
+    if DEMO or not profile:
+        return 409, {"message": "请先在平台接入中选好已登录的浏览器。"}
+    if XHS_SYNC_LOCK.acquire(blocking=False):
+        kv_set(f"xhs:sync:{profile}", {"done": 0, "started": int(time.time())})
+        threading.Thread(target=xhs_sync, args=(profile,), daemon=True).start()
+    return {"running": True}
+
+
+def api_xhs_comments(qs):
+    if DEMO:
+        return 409, {"message": "请在正式工作台里读取小红书笔记。"}
+    profile = kv_get("opencli:last_profile")
+    iid = qs.get("item")
+    notes, selected = [], {}
+    for w in xhs_catalog(profile):
+        data = xhs_snapshot(profile, w["id"])
+        notes.append({"id": w["id"], "title": w["title"], "count": w.get("comments"),
+                      "synced_at": data.get("synced_at"), "stored": len(data.get("rows", []))})
+        if iid == w["id"]:
+            selected = {"rows": [{k: v for k, v in row.items() if k != "uid"} for row in data.get("rows", [])],
+                        "total": data.get("total")}
+    if iid and not selected:
+        return 404, {"message": "当前账号没有这条笔记。"}
+    return {"notes": notes, **selected, "sync": kv_get(f"xhs:sync:{profile}") or {}, "running": XHS_SYNC_LOCK.locked()}
+
+
+def api_xhs_reply(b):
+    profile = kv_get("opencli:last_profile")
+    iid, cid, text = b.get("item"), b.get("cid"), b.get("text")
+    check = b.get("check") is True
+    if DEMO or (not check and b.get("confirmed") is not True):
+        return 400, {"message": "请先核对收件人并确认回复。"}
+    if (not isinstance(text, str) or not 1 <= len(text.strip()) <= 300 or "\x00" in text
+            or not any(w["id"] == iid for w in xhs_catalog(profile))):
+        return 400, {"message": "请核对笔记和回复内容。"}
+    text = text.strip()
+    rows = xhs_snapshot(profile, iid).get("rows", [])
+    if not any(r["cid"] == cid and not r["is_me"] for r in rows):
+        return 404, {"message": "没有找到可回复的原评论。"}
+    with XHS_REPLY_LOCK:
+        import hashlib
+        key = f"xhs:reply:{profile}:{iid}:{cid}:" + hashlib.sha256(text.encode()).hexdigest()
+        previous = kv_get(key)
+        if not check and previous and time.time() - previous["ts"] < 86400:
+            return 409, {"message": "这条回复已提交过，请先在小红书核对。"}
+        if not check:
+            kv_set(key, {"status": "unknown", "ts": int(time.time())})
+        try:
+            result = xhs_command(profile, "reply-check" if check else "reply", iid, "--cid", cid, "--text=" + text)
+        except platform_bridge.BridgeError as error:
+            return error.status, error.payload()
+        if check and result.get("status") == "ready":
+            return {"status": "ready", "message": "已核对收件人、填入文字并取消。"}
+        if not check and result.get("status") == "submitted":
+            kv_set(key, {"status": "submitted", "ts": int(time.time())})
+            return {"status": "submitted", "message": "小红书已确认发送。同步评论后可以查看最新回复。"}
+        return 502, {"message": "未拿到平台回执，请先到小红书核对。"}
+
+
+
+def cache_weixin_drafts(appid, result):
+    snapshot = {**result, "synced_at": int(time.time())}
+    if "overview" in result:
+        snapshot["overview_at"] = snapshot["synced_at"]
+    else:
+        previous = kv_get(f"opencli:weixin:{appid}") or {}
+        snapshot.update({k: previous[k] for k in ("overview", "overview_at") if k in previous})
+    kv_set(f"opencli:weixin:{appid}", snapshot)
+    return snapshot
+
+
+def api_opencli(qs):
+    if DEMO:
+        return 409, {"message": "请在正式工作台里连接账号。"}
+    try:
+        platform = qs.get("platform")
+        if platform == "weixin":
+            credentials = weixin_drafts.connection(Path(DATA_DIR) / "weixin-connection.dpapi")
+            draft = weixin_drafts.read_drafts(*credentials)
+            if qs.get("overview") == "1":
+                draft["overview"] = weixin_drafts.account_overview(*credentials)
+            return cache_weixin_drafts(credentials[0], draft)
+        result = platform_bridge.read_items(qs)
+        profile = qs.get("profile")
+        if platform in PLATFORM_SNAPSHOTS and profile:
+            result = {**result, "synced_at": int(time.time())}
+            if platform == "douyin":
+                # The creator catalogue includes some works outside the official
+                # published list. Link only a catalogue that overlaps this account.
+                items = result["items"]
+                own_ids = {r["item_id"] for r in q("SELECT item_id FROM works WHERE ord<999")}
+                if own_ids and not any(row["aweme_id"] in own_ids for row in items):
+                    return 409, {"message": "当前浏览器的作品目录与本机账号不匹配，保留上次同步的数据。"}
+                ordered = sorted(items, key=lambda row: row.get("published_at") or int(row["aweme_id"]) >> 32, reverse=True)
+                with _dblock, CONN:
+                    # Keep historical comments, but rank the current catalogue first.
+                    CONN.execute("UPDATE works SET ord=?", (max(999, len(ordered)),))
+                    CONN.executemany("""INSERT INTO works(item_id,created,ord,source_title,total) VALUES(?,?,?,?,?)
+                                     ON CONFLICT(item_id) DO UPDATE SET ord=excluded.ord,
+                                     source_title=COALESCE(excluded.source_title,works.source_title),
+                                     total=COALESCE(excluded.total,works.total)""", [
+                        (row["aweme_id"], row.get("published_at") or int(row["aweme_id"]) >> 32, i,
+                         row.get("title") or None, row.get("comment_count")) for i, row in enumerate(ordered)])
+            kv_set(f"opencli:{profile}:{platform}", result)
+            kv_set("opencli:last_profile", profile)
+        return result
+    except platform_bridge.BridgeError as error:
+        return error.status, error.payload()
+
+
+def api_opencli_status(_qs):
+    if DEMO:
+        return 409, {"message": "请在正式工作台里连接账号。"}
+    try:
+        return {**platform_bridge.profiles(), "preferred_profile": kv_get("opencli:last_profile")}
+    except platform_bridge.BridgeError as error:
+        return error.status, error.payload()
+
+
+def api_opencli_snapshot(qs):
+    if DEMO:
+        return 409, {"message": "请在正式工作台里读取账号数据。"}
+    profile = qs.get("profile") or kv_get("opencli:last_profile")
+    try:
+        platform_bridge.profile_args(profile)
+    except platform_bridge.BridgeError as error:
+        return error.status, error.payload()
+    snapshots = {}
+    if profile:
+        snapshots = {site: kv_get(f"opencli:{profile}:{site}") for site in PLATFORM_SNAPSHOTS}
+    try:
+        appid, _ = weixin_drafts.connection(Path(DATA_DIR) / "weixin-connection.dpapi")
+    except platform_bridge.BridgeError:
+        return {"profile": profile, "snapshots": snapshots, "weixin_configured": False}
+    snapshots["weixin"] = kv_get(f"opencli:weixin:{appid}")
+    return {"profile": profile, "snapshots": snapshots, "weixin_configured": True}
+
+
+def api_platform_preview(data):
+    try:
+        return platform_bridge.preview_submission(data)
+    except platform_bridge.BridgeError as error:
+        return error.status, error.payload()
+
+
+def api_weixin_connect(data):
+    if DEMO:
+        return 409, {"message": "请在正式工作台里连接公众号。"}
+    try:
+        result = weixin_drafts.connect_and_read(Path(DATA_DIR) / "weixin-connection.dpapi", data)
+        return cache_weixin_drafts(data["appid"].strip(), result)
+    except platform_bridge.BridgeError as error:
+        return error.status, error.payload()
+
+
+GET_ROUTES = {"/api/xhs/comments": api_xhs_comments,
+              "/api/state": api_state, "/api/comments": api_comments, "/api/search": api_search,
               "/api/videotext": api_videotext, "/api/videocomments": api_videocomments, "/api/avatar": api_avatar,
               "/api/insights": api_insights, "/api/topics": api_topics_get, "/api/ideas": api_ideas,
               "/api/ideas/export": api_ideas_export, "/api/analysis": api_analysis,
               "/api/analysis/export": api_analysis_export, "/api/settings": api_settings, "/api/an/tasks": api_an_tasks,
               "/api/an/reports": api_an_reports, "/api/an/report": api_an_report,
-              "/api/an/report/export": api_an_report_export, "/api/brief": api_brief, "/api/setup": api_setup}
-POST_ROUTES = {"/api/reply": api_reply, "/api/label": api_label, "/api/followup": api_followup,
+              "/api/an/report/export": api_an_report_export, "/api/brief": api_brief, "/api/setup": api_setup,
+              "/api/opencli": api_opencli, "/api/opencli/status": api_opencli_status,
+              "/api/opencli/snapshot": api_opencli_snapshot}
+POST_ROUTES = {"/api/xhs/sync": api_xhs_sync, "/api/xhs/reply": api_xhs_reply,
+               "/api/reply": api_reply, "/api/label": api_label, "/api/followup": api_followup,
                "/api/seen": api_seen, "/api/refresh": api_refresh, "/api/auth/begin": api_auth_begin,
                "/api/auth/complete": api_auth_complete, "/api/avatar/preview": api_voice_preview,
                "/api/snippet": api_snippet, "/api/idea": api_idea, "/api/topics": api_topics_set,
@@ -4294,12 +4839,13 @@ POST_ROUTES = {"/api/reply": api_reply, "/api/label": api_label, "/api/followup"
                "/api/analysis/ai": api_analysis_ai, "/api/settings/ai": api_settings_ai,
                "/api/settings/ai/test": api_settings_ai_test, "/api/settings/save": api_settings_save,
                "/api/an/estimate": api_an_estimate, "/api/an/start": api_an_start, "/api/an/cancel": api_an_cancel,
-               "/api/an/report/delete": api_an_report_delete}
+               "/api/an/report/delete": api_an_report_delete, "/api/opencli/preview": api_platform_preview,
+               "/api/opencli/weixin/connect": api_weixin_connect}
 # 网页只许加载本机的脚本和样式；图片（头像、封面）和试听音频来自抖音的 https 地址。不许被别的网页套在框里。
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; "
        "media-src https:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 CTYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
-          ".png": "image/png", ".ico": "image/x-icon"}
+          ".png": "image/png", ".ico": "image/x-icon", ".html": "text/html; charset=utf-8"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -4367,31 +4913,120 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"message": "令牌不对，刷新页面再试"})
         self._call(route, {k: v[0] for k, v in parse_qs(u.query).items()})
 
+    def _reject_post(self, message):
+        # A reset with unread request bytes can discard the 403 response on Windows.
+        # Only drain small JSON requests, bounded in both bytes and waiting time.
+        self.close_connection = True
+        self._send(403, {"message": message})
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            length = int(self.headers.get("Content-Length") or 0)
+            if 0 < length <= 65536:
+                self.connection.settimeout(0.5)
+                self.rfile.read(length)
+        except (OSError, ValueError):
+            pass
+
     def do_POST(self):
         if not self._host_ok():
-            return self._send(403, {"message": "只允许本机访问"})
+            return self._reject_post("只允许本机访问")
         origin = self.headers.get("Origin")
         if origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
-            return self._send(403, {"message": "来源不对"})
+            return self._reject_post("来源不对")
         if not self._authed():
-            return self._send(403, {"message": "令牌不对，刷新页面再试"})
-        n = int(self.headers.get("Content-Length") or 0)
+            return self._reject_post("令牌不对，刷新页面再试")
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n < 0:
+            self.close_connection = True
+            return self._send(400, {"message": "请求长度不正确"})
+        path = urlparse(self.path).path
+        if path == "/api/opencli/submit":
+            self.close_connection = True
+            return self._call(self._opencli_submit, n)
         if n > 65536:
             return self._send(413, {"message": "请求太大"})
         try:
             b = json.loads(self.rfile.read(n) or b"{}") if n else {}
         except ValueError:
             return self._send(400, {"message": "请求格式不对"})
-        route = POST_ROUTES.get(urlparse(self.path).path)
+        route = POST_ROUTES.get(path)
         if not route or not isinstance(b, dict):
             return self._send(404, {"message": "没有这个接口"})
         self._call(route, b)
+
+    def _opencli_submit(self, total):
+        if DEMO:
+            return 409, {"message": "请在正式工作台里连接账号。"}
+        bridge = platform_bridge
+        if total > 4 + bridge.MAX_METADATA + bridge.MAX_MEDIA + 9 * bridge.MAX_IMAGE:
+            return 413, {"message": "投稿素材过大。"}
+        if total < 4 or self.headers.get("Content-Type") != "application/octet-stream":
+            return 400, {"message": "投稿内容格式不正确。"}
+        if not bridge.LOCK.acquire(blocking=False):
+            return 409, {"message": "另一条投稿还在处理，请等它结束。"}
+        previous_timeout = self.connection.gettimeout()
+        try:
+            # Four bytes for the UTF-8 JSON length, then metadata and raw files.
+            self.connection.settimeout(30)
+            header_size = int.from_bytes(self.rfile.read(4), "big")
+            if not 0 < header_size <= min(total - 4, bridge.MAX_METADATA):
+                return 400, {"message": "投稿内容格式不正确。"}
+            data = json.loads(self.rfile.read(header_size))
+            files = bridge.submission_metadata(data)
+            if sum(file["size"] for file in files) != total - 4 - header_size:
+                return 400, {"message": "素材长度不正确。"}
+            with tempfile.TemporaryDirectory(prefix="opencli-upload-", dir=DATA_DIR) as folder:
+                paths = []
+                for index, file in enumerate(files, 1):
+                    path = os.path.join(folder, f"{file['kind']}-{index}{file['ext']}")
+                    remaining = file["size"]
+                    with open(path, "wb") as output:
+                        while remaining:
+                            chunk = self.rfile.read(min(remaining, 1024 * 1024))
+                            if not chunk:
+                                return 400, {"message": "素材传输已中断，请重新选择文件。"}
+                            output.write(chunk)
+                            remaining -= len(chunk)
+                    paths.append(path)
+                self.connection.settimeout(previous_timeout)
+                return bridge.submit(data, paths)
+        except bridge.BridgeError as error:
+            return error.status, error.payload()
+        except ValueError:
+            return 400, {"message": "投稿内容格式不正确。"}
+        except TimeoutError:
+            return 408, {"message": "素材传输超时，请重试。"}
+        except OSError:
+            return 500, {"message": "本机无法暂存素材，请检查磁盘空间和工作台目录权限。"}
+        finally:
+            self.connection.settimeout(previous_timeout)
+            bridge.LOCK.release()
 
 
 def port_in_use(port):
     with socket.socket() as s:
         s.settimeout(0.5)
         return s.connect_ex((HOST, port)) == 0
+
+
+def open_dashboard(url):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        conn = http.client.HTTPConnection(HOST, PORT, timeout=0.5)
+        try:
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            if response.status == 200 and response.getheader("Server", "").startswith(Handler.server_version + " "):
+                return webbrowser.open(url)
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
+        time.sleep(0.2)
+    return False
 
 
 class DashServer(ThreadingHTTPServer):
@@ -4403,15 +5038,19 @@ class DashServer(ThreadingHTTPServer):
 def main():
     global PORT
     safe_console()
-    want_open, demo = "--open" in sys.argv, "--demo" in sys.argv
+    platforms = "--open-platforms" in sys.argv
+    want_open, demo = platforms or "--open" in sys.argv, "--demo" in sys.argv
     if demo and "DY_DASH_PORT" not in os.environ:
         PORT = DEMO_PORT
     url = f"http://{HOST}:{PORT}/"
+    open_url = url + "#platforms" if platforms else url
 
     def already():
-        print(f"端口 {PORT} 已被占用，看板可能已经在运行：{url}")
+        if want_open and open_dashboard(open_url):
+            return
+        print(f"请检查端口 {PORT} 上的服务，或在浏览器打开 {open_url}。")
         if want_open:
-            webbrowser.open(url)
+            raise SystemExit(1)
 
     if port_in_use(PORT):
         return already()
@@ -4429,17 +5068,17 @@ def main():
         print(f"  演示数据放在临时文件夹 {path} ，关掉看板时会自动删掉。")
         threading.Thread(target=demo_ticker, daemon=True).start()
     else:
-        if not os.path.exists(CLI):
-            print("提醒：没找到 douyin-open-cli，看板拿不到数据。打开网页后会有安装引导。")
         db_init()
         an_boot()
-        load_cli_version()
+        if not board_profile():
+            load_cli_version()
         if IS_WIN and not SYS.get("private_dir"):
             print("提醒：没能把 data 文件夹设成只有你自己能读。这台电脑要是还有别人用，把整个工作台文件夹放在你自己的用户文件夹里。")
         threading.Thread(target=poller, daemon=True).start()
     log(f"抖音工作台{'（演示模式）' if demo else ''}已启动：{url}  （关掉这个窗口或按 Ctrl+C 就停了）")
     if want_open:
-        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+        open_after_start = threading.Thread(target=open_dashboard, args=(open_url,), daemon=True)
+        open_after_start.start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

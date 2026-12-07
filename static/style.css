@@ -162,6 +162,17 @@ html[data-demo="1"] a[href*="douyin.com"] { display: none; }   /* 演示数据�
 .topbar { width: min(100% - var(--gutter) * 2, var(--wrap)); margin: 0 auto; padding-top: calc(var(--bar) + var(--space-8)); }
 .view { display: none; width: min(100% - var(--gutter) * 2, var(--wrap)); margin: 0 auto; padding: var(--space-7) 0 var(--space-10); }
 .view.active { display: block; }
+#board-platforms { width: min(100% - var(--gutter) * 2, var(--wrap)); margin: var(--space-5) auto 0; }
+html[data-tab="brief"] #board-platforms { padding-top: var(--bar); }
+html.tv #board-platforms, html[data-board-other] :is(#view-brief, #view-overview) { display: none; }
+#board-other:not([hidden]), #xhs-comments:not([hidden]) { display: block; }
+html[data-xhs-comments] #view-comments, html[data-hide-ask] .w-ask { display: none; }
+#ask-card-toggle:not([hidden]) { margin-inline-start: .75rem; }
+html.tv #ask-card-toggle { display: none; }
+#xhs-note { max-width: 100%; }
+#xhs-list .xhs-nested { margin-inline-start: 1.5rem; }
+#xhs-links { margin-bottom: 12px; }
+@media (max-width: 860px) { html[data-tab="brief"] #board-platforms { padding-top: 0; } }
 #view-brief { width: 100%; padding-top: 0; }
 #brief-root { width: min(100% - var(--gutter) * 2, var(--wrap)); margin: 0 auto; }
 html[data-tab="brief"] .topbar { padding: 0; height: 0; }
@@ -531,6 +542,14 @@ html[data-w="xxl"] #view-overview > #sys-panel { grid-column: span 5; }
 .grid-main { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: var(--space-5); align-items: start; }
 .grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-5); }
 .grid-2 + .panel { margin-top: var(--space-5); }
+#platform-bridge { margin-bottom: var(--space-5); }
+#platform-profiles { display: block; max-width: 24rem; }
+#platform-profile { display: block; margin-top: var(--space-2); }
+.platform-form { display: grid; gap: var(--space-4); }
+.platform-form > label { display: block; }
+.platform-form .field { display: block; margin-top: var(--space-1); }
+.platform-form .platform-confirm { line-height: 1.5; }
+.platform-form .note, .platform-form .modal-actions { margin-top: 0; }
 .stack { display: flex; flex-direction: column; gap: var(--space-5); min-width: 0; }
 .works-table { display: flex; flex-direction: column; }
 .wrow { display: grid; grid-template-columns: minmax(220px, 2.4fr) repeat(4, minmax(88px, 0.7fr)) 120px 132px; align-items: center; gap: var(--space-4); padding: var(--space-4) 0; border-top: 1px solid var(--rule); }

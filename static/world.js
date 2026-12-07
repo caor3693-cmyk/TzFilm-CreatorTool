@@ -467,6 +467,7 @@ export function init(c) {
   }
   function tvIdle() { H.classList.remove('tv-idle'); clearTimeout(TV.idle); if (TV.on) TV.idle = setTimeout(() => H.classList.add('tv-idle'), 3000); }
   function setTv(on, fromUser) {
+    if (on && H.hasAttribute('data-board-other')) return;
     if (on === TV.on) return;
     if (on && D.tab() !== 'brief') D.go('brief');
     if (on && (!stage || getComputedStyle(stage).display === 'none')) { D.store.set('dy_tv', ''); if (fromUser) D.toast('这个窗口太窄，放不下大屏看板。把窗口拉宽，或者在电脑、电视上打开'); return; }
