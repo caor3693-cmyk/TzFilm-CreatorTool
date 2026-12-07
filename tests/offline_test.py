@@ -6,6 +6,7 @@ PROJECT = sys.argv[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, PROJECT)
 import server  # noqa: E402
+from comment_analysis import hot_words, is_ask  # noqa: E402
 
 CALLS = []
 SCRIPT = {}
@@ -40,7 +41,6 @@ def fresh(tmp):
     server.DATA_DIR = tmp
     server.DB_PATH = os.path.join(tmp, "dashboard.db")
     server.db_init()
-    server._TOPIC_CACHE.update(src=None, comp=[])
 
 
 def wrap(data):
@@ -514,15 +514,15 @@ sm = A["summary"]
 check("共分析 9 条有内容的评论（8 个人）" in sm and "最多人在聊「要资源 · 问工具名」（5 条，占 56%）" in sm
       and "提问有 5 条" in sm and "点赞最高的提问是「普通人靠这个能赚钱吗？」（80 赞）" in sm, "一句话结论里的数字都是数出来的")
 check(A["asked"] == "要资源 · 问工具名" and "问得最多的是「要资源 · 问工具名」这一类（2 条）" in sm, "提问里哪类最多也是数出来的")
-check(server.is_ask("要开管理员权限怎么办[钱]") and server.is_ask("有配套的文字版吗") and server.is_ask("是不是得买会员来着") and server.is_ask("App怎么下载")
-      and not server.is_ask("说白了：关键是会用的人如何靠工具省时间，而不是指望工具一键替你干完") and not server.is_ask("其实也省不了什么事"),
+check(is_ask("要开管理员权限怎么办[钱]") and is_ask("有配套的文字版吗") and is_ask("是不是得买会员来着") and is_ask("App怎么下载")
+      and not is_ask("说白了：关键是会用的人如何靠工具省时间，而不是指望工具一键替你干完") and not is_ask("其实也省不了什么事"),
       "别人视频下的提问判得严：带「如何」「什么」的陈述句不算")
 M = server.api_analysis({"id": S2, "set": "mine"})["analysis"]
 check(M["set_name"] == "我的关心点" and {t["name"] for t in M["topics"]} <= {t["name"] for t in server.get_topics()}
       and any(t["name"] == "怎么做 · 入口在哪" for t in M["topics"]), "可以切成「我的关心点」那套主题来看")
 check(server.api_analysis({"id": S2, "set": "x"})[0] == 400 and server.api_analysis({"id": "abc"})[0] == 400, "乱传参数被拒绝")
 
-hw = server.hot_words([(t, 1) for t in [
+hw = hot_words([(t, 1) for t in [
     "提示词工程太重要", "先学提示词工程", "提示词工程怎么入门", "想学提示词工程啊", "搞懂提示词工程才行", "提示词工程",
     "DeepSeek 也能做", "用 deepseek 写的", "Deepseek 真香", "想赚钱", "赚钱难", "赚钱才是目的", "能赚钱吗",
     "这个的了吗呢", "这个的了吗呢", "这个的了吗呢", "哈哈哈哈", "哈哈哈哈", "哈哈哈哈"]])
@@ -531,7 +531,7 @@ check(hwd.get("提示词工程") == 6 and not any(k in hwd for k in ("提示词"
       "5 个字的词整个留下，它的碎片都去掉")
 check(hwd.get("deepseek") == 3 and hwd.get("赚钱") == 4, "英文按整个词算、不分大小写；两个字的词也能认出")
 check(not any(k in hwd for k in ("这个", "的了", "哈哈", "哈哈哈哈", "吗呢")), "虚词和「哈哈哈」不算热词")
-check(server.hot_words([("示例作者讲得真好", 1), ("示例作者牛", 1), ("支持示例作者", 1)], skip="示例作者") == [], "作者自己的名字不算热词")
+check(hot_words([("示例作者讲得真好", 1), ("示例作者牛", 1), ("支持示例作者", 1)], skip="示例作者") == [], "作者自己的名字不算热词")
 
 ex = server.api_analysis_export({"id": S2})
 md = ex["markdown"]
