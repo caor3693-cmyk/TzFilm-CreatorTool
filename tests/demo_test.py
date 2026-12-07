@@ -61,9 +61,9 @@ os.environ["DEEPSEEK_API_KEY"] = "sk-env-key-must-not-be-read-9999"   # 环境�
 
 def wait_tasks(limit=20):
     t0 = time.time()
-    while server.AN_LIVE and time.time() - t0 < limit:
+    while server.analysis_jobs.live() and time.time() - t0 < limit:
         time.sleep(0.02)
-    return not server.AN_LIVE
+    return not server.analysis_jobs.live()
 
 
 def db_text():

@@ -2,6 +2,9 @@
 """离线测试：假的 GATE.run，临时目录，不连外网、不碰真数据库。"""
 import json, os, sqlite3, stat, sys, tempfile, threading, time, urllib.request, urllib.error
 
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
 PROJECT = sys.argv[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, PROJECT)
@@ -780,7 +783,7 @@ def run_task(kind, params, wait=True):
         return r
     tid = r["task"]["id"]
     for _ in range(500):
-        if not wait or tid not in server.AN_LIVE:
+        if not wait or not any(task["id"] == tid for task in server.analysis_jobs.live()):
             break
         time.sleep(0.02)
     return dict(server.db.one("SELECT * FROM an_tasks WHERE id=?", (tid,)))
@@ -876,17 +879,22 @@ ROUTE["radar"] = lambda p: (HOLD.wait(5), J({"summary": "x"}))[1]
 r = server.api_an_start({"kind": "radar", "params": {"keywords": "AI", "days": 7, "n": 20}, "confirmed": True})
 tid = r["task"]["id"]
 for _ in range(200):
-    if server.AN_LIVE[tid].step == 4:
+    if any(task["id"] == tid and task["step"] == 4 for task in server.analysis_jobs.live()):
         break
     time.sleep(0.02)
 live = server.api_an_tasks({})["live"][0]
 check(live["state"] == "running" and live["step"] == 4 and live["steps"] == 4 and live["label"] == "汇总成报告", "跑的过程中能看到进度：第几步、在干什么")
 t2 = server.api_an_start({"kind": "mine", "params": {}, "confirmed": True})["task"]["id"]
-server.api_an_cancel({"id": tid})
-server.api_an_cancel({"id": t2})
+with ThreadPoolExecutor(max_workers=5) as pool:
+    responses = list(pool.map(lambda _: server.api_an_start({"kind": "mine", "params": {}, "confirmed": True}), range(5)))
+new_jobs = [response["task"]["id"] for response in responses if isinstance(response, dict)]
+check(len(new_jobs) == 1 and sum(isinstance(response, tuple) and response[0] == 409 for response in responses) == 4,
+      "并发开始分析时队列上限仍是 3 个")
+for job_id in [tid, t2, *new_jobs]:
+    server.api_an_cancel({"id": job_id})
 HOLD.set()
 for _ in range(300):
-    if not server.AN_LIVE:
+    if not server.analysis_jobs.live():
         break
     time.sleep(0.02)
 check(server.db.one("SELECT state FROM an_tasks WHERE id=?", (t2,))["state"] == "cancelled" and server.api_an_cancel({"id": tid})[0] == 404
@@ -911,17 +919,17 @@ check([r["name"] for r in B["各大类今天的点赞量"]["rows"]] == ["AI", "�
 check(len(B["今天的注意力在哪"]["items"][0]["vids"]) == 2 and [i["title"] for i in B["各大类在聊什么"]["items"]] == ["AI"]
       and "和上一次比" not in B and "注意甲方关系" in B["你可以借的势"]["items"][0]["flag"]
       and "不是全站热榜" in rep["blocks"][-1]["text"], "AI 编出来的编号和大类被丢掉；第一次没有「和上一次比」；写明是抽样不是热榜")
-live0 = len(server.AN_LIVE)
+live0 = len(server.analysis_jobs.live())
 server.pulse_daily()
-check(len(server.AN_LIVE) == live0, "「每天一次」默认关：后台不会自己跑")
+check(len(server.analysis_jobs.live()) == live0, "「每天一次」默认关：后台不会自己跑")
 server.api_settings_save({"pulse_daily": True})
 server.pulse_daily()
-check(len(server.AN_LIVE) == live0, "开了「每天一次」，但 24 小时内刚跑过，也不会再跑")
+check(len(server.analysis_jobs.live()) == live0, "开了「每天一次」，但 24 小时内刚跑过，也不会再跑")
 server.db.execute("UPDATE an_reports SET ts=ts-90000 WHERE kind='pulse'")
 server.db.execute("UPDATE an_tasks SET created=created-90000 WHERE kind='pulse'")
 server.pulse_daily()
 for _ in range(300):
-    if not server.AN_LIVE:
+    if not server.analysis_jobs.live():
         break
     time.sleep(0.02)
 check(server.db.one("SELECT COUNT(*) AS n FROM an_reports WHERE kind='pulse'")["n"] == 2
@@ -959,7 +967,7 @@ rep = server.api_an_report({"id": t["report_id"]})
 B = {b.get("title") or b["t"]: b for b in rep["blocks"]}
 faq = B["反复被问的问题"]["items"][0]
 check(t["state"] == "done" and len(CALLS) == n4 and t["cli_calls"] == 0 and t["ai_calls"] == 1, "我的观众：只用本机存下的数据，一次抖音接口都不调")
-check(rep["title"].startswith("我的观众：") and rep["kind_name"] == "我的观众" and server.task_row(t)["kind_name"] == "我的观众"
+check(rep["title"].startswith("我的观众：") and rep["kind_name"] == "我的观众" and any(task["id"] == t["id"] and task["kind_name"] == "我的观众" for task in server.api_an_tasks({})["recent"])
       and server.AN_KINDS == {"radar": "赛道雷达", "bench": "对标分析", "mine": "我的观众", "pulse": "大盘风向"},
       "新生成的我的观众报告：标题、类型名、任务名都用新名字")
 check(rep["blocks"][0]["title"] == "观众画像" and faq["draft"] == "基础功能免费 [耶]" and faq["cid"] and faq["item_id"] in ("100", "200")
@@ -991,9 +999,23 @@ for i in old_ids:
 server.api_an_report_delete({"id": rep["id"]})
 check(server.api_an_report({"id": rep["id"]})[0] == 404, "报告可以删")
 server.db.execute("INSERT INTO an_tasks(kind, params, state, label, created) VALUES('radar', '{}', 'running', 'x', 1)")
-server.an_boot()
+server.analysis_jobs.start()
 check(server.db.one("SELECT state, err FROM an_tasks WHERE created=1")["err"] == "看板重启了，这次没跑完", "看板重启时，上次没跑完的任务会被标出来")
 server.api_settings_ai({"key": KEY})
+
+actual_save = server.Task.save
+def failed_commit(self, **extra):
+    if "report_id" in extra:
+        raise sqlite3.OperationalError("fixture: could not link task to report")
+    return actual_save(self, **extra)
+
+reports_before = server.db.one("SELECT COUNT(*) FROM an_reports")[0]
+with patch.object(server.Task, "save", failed_commit):
+    failed = run_task("pulse", {})
+check(failed["state"] == "error" and failed["report_id"] is None
+      and server.db.one("SELECT COUNT(*) FROM an_reports")[0] == reports_before,
+      "分析报告与任务结果一起提交，任务落库失败不会留下孤立报告")
+check(run_task("pulse", {})["state"] == "done", "报告提交失败后，同一个工作线程仍能完成下一项任务")
 
 print("13. HTTP：只认本机 + 令牌 + 来源，带安全响应头")
 srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
@@ -1348,7 +1370,6 @@ yes = [c for c in CALLS if "--yes" in c]
 check(all(c[:2] == ["comment", "reply"] for c in yes) and len(yes) == 3, "带 --yes 的只有假 CLI 里的 3 次回复测试（被挡住的重复发送根本没到 CLI）")
 
 # Regressions for installations whose official CLI only exposes video/auth.
-from unittest.mock import patch
 
 pages = [{"ItemIds": ["201", "200"], "HasMore": True, "Cursor": 50},
          {"ItemIds": ["200", "199"], "HasMore": False}]
