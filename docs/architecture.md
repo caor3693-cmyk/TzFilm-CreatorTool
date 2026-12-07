@@ -18,17 +18,20 @@
 | 接入 | 平台接入 | 选择 OpenCLI 浏览器、读取抖音作品和小红书笔记、连接公众号 API 并读取草稿，预检和提交各平台支持的投稿 |
 | 全局 | 设置、首次配置、演示 | 拟定定位、配置 DeepSeek、设置关键词、快捷键和录屏打码。演示以独立数据库和虚构数据走正常报告流程 |
 
-## 依赖方向
+## 运行调用图与依赖方向
 
 ```mermaid
 flowchart TD
   App["app.js · 页面导航和本机 API"] --> PlatformUI["platforms.js · 平台交互"]
   Reports["analysis.js · 分析和报告"] --> PlatformUI
   Motion["motion.js → world.js · 大屏和动效"] --> App
-  App --> Server["server.py · 本机路由和工作流"]
+  App --> HTTP["dashboard_http.py · 本机 HTTP"]
+  HTTP -->|"调用注册的路由"| Server["server.py · 工作流和运行入口"]
   Server --> Accounts["platform_accounts.py · 账号和快照"]
   Server --> Comment["comment_analysis.py · 评论统计"]
   Server --> Store["storage.py · SQLite"]
+  Server --> Jobs["analysis_jobs.py · 队列和报告事务"]
+  Jobs -->|"使用注入的存储接口"| Store
   Accounts --> Store
   Accounts --> Bridge["platform_bridge.py · OpenCLI 进程和投稿"]
   Server --> Bridge
@@ -36,10 +39,13 @@ flowchart TD
   Weixin --> Bridge
   Bridge --> Browser["opencli_*.mjs · 分平台浏览器适配器"]
   Server --> Official["douyin-open-cli · 抖音官方命令"]
-  Server --> AI["DeepSeek · 可选归纳"]
+  Server --> Client["deepseek_client.py · 可选归纳、用量和凭据"]
+  Client --> AI["DeepSeek"]
+  Client --> Values["input_values.py · 输入转换"]
+  Server --> Values
 ```
 
-前端的平台模块由 `app.js` 注入请求、页面切换等能力，启动顺序写在 `static/index.html`。浏览器内部的其他旧页面仍共用 `app.js` 的部分全局工具。后端入口通过 `server.py` 引入相邻模块并保留 `python3 -I server.py` 启动方式。业务模块依赖存储和接入层。
+前端的平台模块由 `app.js` 注入请求、页面切换等能力，启动顺序写在 `static/index.html`。浏览器内部的其他旧页面仍共用 `app.js` 的部分全局工具。后端入口通过 `server.py` 引入相邻模块并保留 `python3 -I server.py` 启动方式。代码依赖从入口流向 HTTP、业务和基础模块。图中的 HTTP 回调、分析任务回调和存储实例均在入口注入。核心模块的 Python 导入关系由架构测试检查。
 
 ## 模块与状态所有权
 
@@ -50,7 +56,11 @@ flowchart TD
 | `platform_bridge.py` | OpenCLI 启动参数、后台专窗、返回格式、投稿校验与回执 | 平台账号模块、媒体上传、抖音浏览器采集 |
 | `weixin_drafts.py` | 公众号 API 调用、草稿和指标投影、凭据读取及 Windows 加密保存 | 平台账号模块 |
 | `comment_analysis.py` | 主题关键词编译、评论标签、常客识别、热词和公开字段裁剪 | 评论区、关心点、平台观众分析、视频快照 |
-| `server.py` | 本机 HTTP 路由、轮询、抖音官方 CLI、搜索和评论区采集、分析工作流和演示数据 | 启动脚本及浏览器 |
+| `server.py` | 启动装配、本机路由表、轮询、抖音官方 CLI、搜索和评论区采集、四类分析工作流、演示数据 | 启动脚本及本机 HTTP 服务 |
+| `dashboard_http.py` | 回环 HTTP、静态资源、令牌和请求来源校验、JSON 与上传流分发 | 启动入口 |
+| `analysis_jobs.py` | 分析入队、取消、并发上限、历史恢复和报告事务 | 四类分析入口、后台定期大盘分析 |
+| `deepseek_client.py` | DeepSeek 凭据、请求、模型、用量、错误和费用估算 | 设置、视频评论 AI 归纳、四类分析 |
+| `input_values.py` | 供输入和平台返回使用的文本规整、可选整数转换 | 工作流、DeepSeek |
 | `static/platforms.js` | 当前页平台、浏览器选择控件、读请求状态、平台投稿表单和小红书回复交互 | 页面导航、分析页 |
 | `static/app.js` | 令牌、总览状态、页面导航、抖音评论及选题库交互 | 分析页、平台模块、动效 |
 | `static/analysis.js` | 分析表单、任务展示、报告和设置 | 分析页、今日要点 |
@@ -63,7 +73,7 @@ flowchart TD
 - `data/secrets.json` 或 `DEEPSEEK_API_KEY` 提供 AI 密钥。公众号凭据由 `WECHAT_APP_ID`、`WECHAT_APP_SECRET` 或本机加密文件提供。浏览器登录由 OpenCLI 扩展所在的会话维护，抖音官方 CLI 保管自己的登录。
 - `DY_DASH_PORT` 配置本机监听端口，`TZFILM_OPENCLI` 显式选定 OpenCLI。抖音官方 CLI 从常用安装目录和 PATH 查找。
 - 路由执行本机 Host、写入来源及页面令牌检查。回复和投稿保留用户确认，回执不明时先核对平台。采集、查询、同步和发布分别按照对应平台的能力处理。
-- 自动刷新任务、作品采样、分析任务进度及系统错误分别由后台采集和分析工作流维护。浏览器可见时，大屏和平台页按各自的周期请求本机服务。
+- 后台采集负责自动刷新、作品采样和调用记录。分析队列负责任务进度、取消和历史恢复。任务结果和报告一次提交。浏览器可见时，大屏和平台页按各自的周期请求本机服务。
 - 点击平台读取失败时，保留最后一次完整的目录。抖音目录要与既有账号作品重合才能替换；目录、作品顺序与已选浏览器一起提交。公众号只同步草稿时沿用上次账号指标。
 - 抖音待回复提醒和研究样本使用不同提问规则。前者偏重少漏回，后者偏重筛出明确问题。小红书评论缺精确到分钟的时刻，按平台能力跳过分钟级批量判断。
 
@@ -77,8 +87,9 @@ flowchart TD
 ## 验证入口
 
 ```sh
+python3 -I tests/architecture_test.py
 python3 -I tests/offline_test.py .
 python3 -I tests/demo_test.py .
 ```
 
-离线测试使用模拟平台和临时数据库，覆盖旧库、编排、API、前端静态资源和回复保护。演示测试另启本机服务，核对请求隔离、模拟数据和启动行为。治理记录及未决项见 [架构治理进度](architecture-governance.md)。
+架构测试执行 Python 依赖、状态所有权与 JavaScript 语法检查。离线测试使用模拟平台和临时数据库，覆盖旧库、编排、API、前端静态资源和回复保护。演示测试另启本机服务，核对请求隔离、模拟数据和启动行为。治理记录及未决项见 [架构治理进度](architecture-governance.md)。
