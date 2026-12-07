@@ -3,6 +3,7 @@
 import json, os, sqlite3, stat, sys, tempfile, threading, time, urllib.request, urllib.error
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 
 PROJECT = sys.argv[1]
@@ -610,7 +611,7 @@ with patch.object(ai_client.os, "replace", side_effect=OSError("fixture: replace
         pass
     else:
         raise AssertionError("应触发模拟的密钥文件写入异常")
-check(server.deepseek.key()[0] == KEY and not list(ai_client.Path(server.DATA_DIR).glob(".secrets-*.tmp")),
+check(server.deepseek.key()[0] == KEY and not list(Path(server.DATA_DIR).glob(".secrets-*.tmp")),
       "密钥写入失败时保留旧值并清理暂存文件")
 
 check(r["ai"] == {**r["ai"], "configured": True, "source": "file", "tail": "WXYZ"} and KEY not in json.dumps(r),
@@ -1346,8 +1347,13 @@ src_all = "".join(open(os.path.join(PROJECT, f), encoding="utf-8").read() for f 
 # 放行的只有两处：开源地址里的仓库名、README 里的作者署名。
 import hashlib  # noqa: E402
 PRIVATE_FP = {3: ['80edc535d7a736e8', '3774f4fc3b06402f'], 6: ['9ccb130ff6dcb968', '70d542fb6b3a4f09', '8afb7eb553f08cdf'], 7: ['c0ffadc0e31482af'], 19: ['62936061c1871ad5']}
-PUBLIC_FILES = ["server.py", "README.md", "tests/offline_test.py", "tests/demo_test.py"] + ["static/" + n for n in sorted(os.listdir(os.path.join(PROJECT, "static")))] \
-    + [n for n in ("启动看板.command", "启动看板.bat", ".gitignore") if os.path.exists(os.path.join(PROJECT, n))]
+project_path = Path(PROJECT)
+public_sources = [
+    *project_path.glob("*.py"), *project_path.glob("*.mjs"), *project_path.glob("*.md"),
+    *project_path.glob("tests/*.py"), *project_path.glob("docs/*.md"),
+    *(path for path in (project_path / "static").iterdir() if path.is_file() and path.suffix != ".svg"),
+    *(project_path / name for name in ("启动看板.command", "启动看板.bat", ".gitignore")),
+]
 
 
 def private_hits(text):
@@ -1361,7 +1367,8 @@ def private_hits(text):
     return out
 
 
-leaks = {f: private_hits(open(os.path.join(PROJECT, f), encoding="utf-8").read()) for f in PUBLIC_FILES if not f.endswith(".svg")}
+leaks = {str(path.relative_to(project_path)): private_hits(path.read_text(encoding="utf-8"))
+         for path in public_sources if path.is_file()}
 leaks = {f: v for f, v in leaks.items() if v}
 check(not leaks and private_hits("x" + "".join(["Tz", "Fi", "lm"]) + "x") and "S.me.nickname" in open(os.path.join(PROJECT, "static", "world.js"), encoding="utf-8").read(),
       "要开源的文件里（代码、界面、文档、这份测试）都不出现具体的人名、粉丝数、真实作品 ID；背景字纹用的是当前账号自己的昵称")
