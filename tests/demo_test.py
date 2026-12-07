@@ -55,7 +55,7 @@ def spy_sqlite(path, *a, **k):
     return real_sqlite(path, *a, **k)
 
 
-server.sqlite3.connect = spy_sqlite
+sqlite3.connect = spy_sqlite
 os.environ["DEEPSEEK_API_KEY"] = "sk-env-key-must-not-be-read-9999"   # 环境里就算有 key，演示模式也不许读、不许露出末 4 位
 
 
@@ -69,8 +69,8 @@ def wait_tasks(limit=20):
 def db_text():
     """把演示数据库里所有的字都倒出来（JSON 里转义过的中文也还原）。"""
     out = []
-    for t in [r["name"] for r in server.q("SELECT name FROM sqlite_master WHERE type='table'")]:
-        for row in server.q(f"SELECT * FROM {t}"):
+    for t in [r["name"] for r in server.db.query("SELECT name FROM sqlite_master WHERE type='table'")]:
+        for row in server.db.query(f"SELECT * FROM {t}"):
             for v in row:
                 if isinstance(v, str):
                     out.append(v)
@@ -272,7 +272,7 @@ item = works[0]["item_id"]
 target = next(c for c in cms[item] if c["is_q"] and not c["my_reply"])
 body = {"item": item, "cid": target["cid"], "text": "演示里回一句 [耶]"}
 check(server.api_reply(body)[0] == 400 and server.api_reply({**body, "text": " ", "confirmed": True})[0] == 400
-      and server.api_reply({**body, "text": "字" * 301, "confirmed": True})[0] == 400 and server.q1("SELECT COUNT(*) AS n FROM sent")["n"] == 3,
+      and server.api_reply({**body, "text": "字" * 301, "confirmed": True})[0] == 400 and server.db.one("SELECT COUNT(*) AS n FROM sent")["n"] == 3,
       "回复：没在网页里确认、内容是空的、超过 300 字，照样被拒绝")
 r = server.api_reply({**body, "confirmed": True})
 check(r["status"] == "submitted" and r["demo"] is True and r["message"].startswith("演示模式：") and "没有真的发" in r["message"] and not TRIPS,
@@ -282,7 +282,7 @@ time.sleep(0.4)
 after = {c["cid"]: c for c in server.api_comments({"item": item})["comments"]}
 check(after[target["cid"]]["my_reply"] == body["text"] and server.api_state({})["sent"][0]["status"] == "verified" and not TRIPS,
       "这条回复只记在演示数据里：评论显示「你回过」，过一会儿标成已核对")
-n0, t0_, p0 = len(after), server.q1("SELECT total FROM works WHERE item_id=?", (item,))["total"], works[0]["polled"]
+n0, t0_, p0 = len(after), server.db.one("SELECT total FROM works WHERE item_id=?", (item,))["total"], works[0]["polled"]
 rf = server.api_refresh({"what": "item", "item": item})
 w1 = [w for w in server.api_state({})["works"] if w["item_id"] == item][0]
 check(rf == {"ok": True, "demo": True} and w1["stored"] == n0 + 1 and w1["total"] == t0_ + 1 and w1["polled"] > p0 and w1["status"]["state"] == "done"
@@ -295,7 +295,7 @@ check(all(c == 409 and d["demo"] is True and d["message"].startswith("演示模�
 check(server.api_settings_save({"positioning": "改一下定位"})["settings"]["positioning"] == "改一下定位" and server.api_label({"item": item, "label": "换个名字"})["ok"]
       and server.api_snippet({"text": "演示里加一条常用回复"})["ok"] and server.api_followup({"cid": target["cid"], "item": item})["ok"],
       "只动本机数据的操作（改定位、改作品名、加常用回复、标待跟进）照常能用，改的是演示数据")
-snaps = lambda: server.q1("SELECT COUNT(*) AS n FROM vc_snapshots")["n"]  # noqa: E731
+snaps = lambda: server.db.one("SELECT COUNT(*) AS n FROM vc_snapshots")["n"]  # noqa: E731
 n1 = snaps()
 c1 = server.api_analysis_start({"id": V1})
 c2 = server.api_analysis_start({"id": "2000000000000000007", "title": "演示里新分析的一条"})
@@ -321,7 +321,7 @@ server.DEMO_STEP = 0
 check(full3[0] == 409 and wait_tasks(), "一次最多排 3 个分析，演示里也一样；排着的都能跑完")
 ids["bench"] = server.api_an_start({"kind": "bench", "params": {"vids": ["2000000000000000009"]}, "confirmed": True})["task"]["id"]
 wait_tasks()
-rows = {k: dict(server.q1("SELECT * FROM an_tasks WHERE id=?", (i,))) for k, i in ids.items()}
+rows = {k: dict(server.db.one("SELECT * FROM an_tasks WHERE id=?", (i,))) for k, i in ids.items()}
 after_n = {k: len(server.api_an_reports({"kind": k})["reports"]) for k in server.AN_KINDS}
 check(all(r["state"] == "done" and r["cli_calls"] == 0 and r["ai_calls"] >= 1 and r["report_id"] for r in rows.values()) and rows["bench"]["ai_calls"] == 3
       and all(after_n[k] == before[k] + 1 for k in before) and not TRIPS,
@@ -341,17 +341,17 @@ while time.monotonic() < deadline:
 server.api_an_cancel({"id": tid})
 wait_tasks()
 server.DEMO_STEP = 0
-check(live and live[0]["state"] == "running" and live[0]["step"] == 1 and server.q1("SELECT state, report_id FROM an_tasks WHERE id=?", (tid,))[:] == ("cancelled", None),
+check(live and live[0]["state"] == "running" and live[0]["step"] == 1 and server.db.one("SELECT state, report_id FROM an_tasks WHERE id=?", (tid,))[:] == ("cancelled", None),
       "演示里跑分析也能看到进度、也能取消")
 server.api_idea({"add": {"id": "2000000000000000012", "kind": "video", "title": "演示里收藏一条"}, "keyword": "x"})
-check(server.q1("SELECT link, cover FROM ideas WHERE vid='2000000000000000012'")[:] == ("", ""), "演示里收藏视频：不给它编一个打不开的链接")
+check(server.db.one("SELECT link, cover FROM ideas WHERE vid='2000000000000000012'")[:] == ("", ""), "演示里收藏视频：不给它编一个打不开的链接")
 check(not TRIPS and DB_OPENED == [os.path.realpath(server.DB_PATH)], "到这里为止：CLI 0 次，子进程 0 个，DeepSeek 0 次，外网 0 次，数据库只开过临时的那一个")
 
 # ------------------------------------------------------------------ 4. 模拟器
 print("4. 模拟器：每隔几十秒来一条新评论、粉丝数动一下（只改演示数据）")
 s0 = server.api_state({})
-rows0 = server.q1("SELECT COUNT(*) AS n FROM followers")["n"]
-c0 = server.q1("SELECT COUNT(*) AS n FROM comments")["n"]
+rows0 = server.db.one("SELECT COUNT(*) AS n FROM followers")["n"]
+c0 = server.db.one("SELECT COUNT(*) AS n FROM comments")["n"]
 for name in server.TASK_ORDER:
     server.POLL[name]["done"] = time.time() - 4000
 for _ in range(12):
@@ -360,8 +360,8 @@ s1_ = server.api_state({})
 hot = set(server.recent_items()[:server.HOT_WORKS])
 grew = {w["item_id"]: w["total"] - [x for x in s0["works"] if x["item_id"] == w["item_id"]][0]["total"] for w in s1_["works"]}
 check(s1_["followers"]["current"] != s0["followers"]["current"] and abs(s1_["followers"]["current"] - s0["followers"]["current"]) <= 36
-      and server.q1("SELECT COUNT(*) AS n FROM followers")["n"] <= rows0 + 2, "走 12 步：粉丝数动了（每步最多 3 个），曲线上只多一两个点，不会越攒越密")
-check(server.q1("SELECT COUNT(*) AS n FROM comments")["n"] == c0 + 12 and sum(grew.values()) == 12 and {k for k, v in grew.items() if v} <= hot
+      and server.db.one("SELECT COUNT(*) AS n FROM followers")["n"] <= rows0 + 2, "走 12 步：粉丝数动了（每步最多 3 个），曲线上只多一两个点，不会越攒越密")
+check(server.db.one("SELECT COUNT(*) AS n FROM comments")["n"] == c0 + 12 and sum(grew.values()) == 12 and {k for k, v in grew.items() if v} <= hot
       and all(w["polled"] >= s0["now"] for w in s1_["works"] if w["item_id"] in hot and grew[w["item_id"]])
       and sum(w["new"] for w in s1_["works"]) >= sum(w["new"] for w in s0["works"]) + 12,
       "来了 12 条新评论，都落在最近两条作品上；评论数和「拉取时间」跟着变，网页会把它们当成新来的")
@@ -369,7 +369,7 @@ check(all(st_["last"] > time.time() - 5 for st_ in s1_["poll"]["tasks"].values()
 server.DEMO_LIVE_KEEP = 5
 for _ in range(8):
     server.demo_tick()
-check(server.q1("SELECT COUNT(*) AS n FROM comments WHERE uid LIKE 'demo-live-%'")["n"] == 5, "模拟器加进来的评论有上限，开几天也不会越攒越多")
+check(server.db.one("SELECT COUNT(*) AS n FROM comments WHERE uid LIKE 'demo-live-%'")["n"] == 5, "模拟器加进来的评论有上限，开几天也不会越攒越多")
 src = open(os.path.join(PROJECT, "server.py"), encoding="utf-8").read()
 check(server.INTERVALS == {"auth": 300, "profile": 1800, "followers": 600, "works": 1800, "comments": 360, "myreplies": 600, "avatar": 3600}
       and not re.search(r"INTERVALS\[[^\]]+\]\s*=[^=]", src) and "INTERVALS.update" not in src and st["poll"]["tasks"]["comments"]["every"] == 360,
@@ -590,7 +590,7 @@ if os.name != "nt":
 else:
     print("  （Windows 上结束进程就是直接杀掉，「退出后删临时文件夹」这一项只在 macOS / Linux 上验）")
 
-server.CONN.close()
+server.db.close()
 for d in (tmp, wtmp):
     shutil.rmtree(d, ignore_errors=True)
 print(f"\n全部通过：{OK} 项检查。真 CLI 0 次，DeepSeek 0 次，外部请求 0 次，没碰 data/。")

@@ -39,8 +39,6 @@ def check(cond, msg):
 def fresh(tmp):
     server.DATA_DIR = tmp
     server.DB_PATH = os.path.join(tmp, "dashboard.db")
-    if server.CONN:
-        server.CONN.close()
     server.db_init()
     server._TOPIC_CACHE.update(src=None, comp=[])
 
@@ -76,40 +74,58 @@ INSERT INTO followers VALUES(1700000000, 1000);
 """)
 old.commit(); old.close()
 fresh(tmp)
-cols = {r["name"] for r in server.q("PRAGMA table_info(comments)")}
+cols = {r["name"] for r in server.db.query("PRAGMA table_info(comments)")}
 check("uid" in cols, "comments 表补上了 uid 列")
-check(server.q1("SELECT text FROM comments WHERE cid='1'")["text"] == "老评论 怎么收费", "老评论还在")
-check(server.q1("SELECT count FROM followers")["count"] == 1000, "老粉丝记录还在")
-tables = {r["name"] for r in server.q("SELECT name FROM sqlite_master WHERE type='table'")}
+check(server.db.one("SELECT text FROM comments WHERE cid='1'")["text"] == "老评论 怎么收费", "老评论还在")
+check(server.db.one("SELECT count FROM followers")["count"] == 1000, "老粉丝记录还在")
+tables = {r["name"] for r in server.db.query("SELECT name FROM sqlite_master WHERE type='table'")}
 check({"snippets", "ideas", "transcripts", "searches", "cli_calls", "errors"} <= tables, "新表都建好了")
-check(server.q1("SELECT COUNT(*) AS n FROM snippets")["n"] == 6, "预填了 6 条常用回复")
-server.x("INSERT INTO followers VALUES(1700000600, 1001)")
-server.CONN.close(); server.db_init()
+check(server.db.one("SELECT COUNT(*) AS n FROM snippets")["n"] == 6, "预填了 6 条常用回复")
+server.db.execute("INSERT INTO followers VALUES(1700000600, 1001)")
+server.db_init()
 wal = os.path.join(tmp, "dashboard.db-wal")
 check((not os.path.exists(wal) or os.path.getsize(wal) == 0) and os.path.getsize(server.DB_PATH) > 8192
-      and server.q1("SELECT COUNT(*) AS n FROM followers")["n"] == 2, "重启时把临时文件里的数据并回主库，数据都在")
-server.x("DELETE FROM followers WHERE ts=1700000600")
+      and server.db.one("SELECT COUNT(*) AS n FROM followers")["n"] == 2, "重启时把临时文件里的数据并回主库，数据都在")
+server.db.execute("DELETE FROM followers WHERE ts=1700000600")
 if os.name == "nt":
     check(server.SYS["private_dir"], "data 目录已经应用当前 Windows 用户的访问权限")
 else:
     check(stat.S_IMODE(os.stat(tmp).st_mode) == 0o700, "data 目录权限是 700")
     check(stat.S_IMODE(os.stat(server.DB_PATH).st_mode) == 0o600, "数据库文件权限是 600")
-server.x("DELETE FROM snippets")
-server.CONN.close(); server.db_init()
-check(server.q1("SELECT COUNT(*) AS n FROM snippets")["n"] == 0, "删光常用回复后重启，不会又塞回来")
+server.db.execute("DELETE FROM snippets")
+server.db_init()
+check(server.db.one("SELECT COUNT(*) AS n FROM snippets")["n"] == 0, "删光常用回复后重启，不会又塞回来")
 st = server.api_state({})
 check(st["works"][0]["stored"] == 1 and st["sys"]["calls_today"] == 0, "老库上 /api/state 能正常出")
 r = server.api_insights({"days": "0"})
 check(r["total"] == 1 and r["topics"][0]["name"] == "钱和积分" and r["topics"][0]["n"] == 1, "老评论（没有 uid）也能归类")
 
+# A failing batch and a failing group of statements must leave no partial writes.
+try:
+    server.db.executemany("INSERT INTO snippets(text) VALUES(?)", [("rollback-batch",), ("rollback-batch",)])
+except sqlite3.IntegrityError:
+    pass
+else:
+    raise AssertionError("重复短语应触发唯一性约束")
+try:
+    with server.db.transaction():
+        server.db.set("rollback-key", True)
+        raise ValueError("test rollback")
+except ValueError:
+    pass
+server.db.set("after-rollback", True)
+check(server.db.one("SELECT text FROM snippets WHERE text='rollback-batch'") is None
+      and server.db.get("rollback-key") is None and server.db.get("after-rollback") is True,
+      "批量写入和显式事务失败时均回滚，之后仍可正常写入")
+
 # ------------------------------------------------------------------ 2. 评论入库 / 归类 / 铁粉
 print("2. 评论入库、主题归类、铁粉、疑似批量")
 tmp = tempfile.mkdtemp(prefix="dd-new-")
 fresh(tmp)
-server.kv_set("profile", {"nickname": "示例博主", "followers": 123456})
+server.db.set("profile", {"nickname": "示例博主", "followers": 123456})
 now = int(time.time())
-server.x("INSERT INTO works(item_id, created, label, ord) VALUES('100', ?, '作品A', 0)", (now - 5 * 86400,))
-server.x("INSERT INTO works(item_id, created, label, ord) VALUES('200', ?, '作品B', 1)", (now - 9 * 86400,))
+server.db.execute("INSERT INTO works(item_id, created, label, ord) VALUES('100', ?, '作品A', 0)", (now - 5 * 86400,))
+server.db.execute("INSERT INTO works(item_id, created, label, ord) VALUES('200', ?, '作品B', 1)", (now - 9 * 86400,))
 batch = [cmt(900 + i, f"这个平台扶持计划真的很棒值得推荐第{i}条啊", f"水军{i}", f"u9{i}", ct=now - 7000 + i * 20) for i in range(7)]
 PAGES = {
     "100": [
@@ -133,8 +149,8 @@ SCRIPT["comment list"] = lambda a: wrap({"total": len(PAGES[a[a.index("--video-i
 for iid in ("100", "200"):
     ok, err = server.refresh_comments(iid)
     check(ok, f"作品 {iid} 评论拉取成功（假 CLI）")
-check(server.q1("SELECT uid FROM comments WHERE cid='1'")["uid"] == "u1", "评论人的 ID 存下来了")
-check(server.q1("SELECT COUNT(*) AS n FROM my_replies WHERE parent_cid='6'")["n"] == 1, "列表里自己的回复被认出来")
+check(server.db.one("SELECT uid FROM comments WHERE cid='1'")["uid"] == "u1", "评论人的 ID 存下来了")
+check(server.db.one("SELECT COUNT(*) AS n FROM my_replies WHERE parent_cid='6'")["n"] == 1, "列表里自己的回复被认出来")
 data = server.analyze()
 A = {c["cid"]: c for c in data["100"]}
 B = {c["cid"]: c for c in data["200"]}
@@ -189,7 +205,7 @@ print("5. 总览数据：粉丝每日新增、作品增长、系统状态")
 day = 86400
 base = int(time.mktime(time.localtime(now)[:3] + (0, 0, 1, 0, 0, -1)))  # 今天 0 点刚过
 for ts, c in [(base - 3 * day, 1000), (base - 3 * day + 3600, 1010), (base - 2 * day, 1040), (base, 1100), (now, 1112)]:
-    server.x("INSERT OR REPLACE INTO followers(ts, count) VALUES(?, ?)", (ts, c))
+    server.db.execute("INSERT OR REPLACE INTO followers(ts, count) VALUES(?, ?)", (ts, c))
 st = server.api_state({})
 daily = st["followers"]["daily"]
 check([d["delta"] for d in daily] == [10, 30, 72], "每日新增：第一天从开始记算 +10，第二天 +30，隔一天后 +72")
@@ -215,9 +231,9 @@ for _ in range(3):
 s = server.sys_info()
 check(s["calls_today"] == 6 and s["fails_today"] == 3, "失败的调用也计数：共 6 次、失败 3 次")
 server.note_call(["auth", "status"], {"ok": True, "data": {"logged_in": True}})
-check(server.sys_info()["calls_today"] == 6 and server.q1("SELECT n FROM cli_calls WHERE cmd='auth status'")["n"] == 1, "只读本机的「登录状态」记了账，但不算进调接口次数")
+check(server.sys_info()["calls_today"] == 6 and server.db.one("SELECT n FROM cli_calls WHERE cmd='auth status'")["n"] == 1, "只读本机的「登录状态」记了账，但不算进调接口次数")
 r_before = server.api_state({})["insight_rev"]
-server.x("UPDATE comments SET digg=digg+1 WHERE cid='1'")
+server.db.execute("UPDATE comments SET digg=digg+1 WHERE cid='1'")
 check(server.api_state({})["insight_rev"] != r_before, "点赞数变了，总览也知道要重算关心点")
 check(s["errors"][0]["n"] == 3 and s["errors"][0]["src"] == "search video" and "太频繁" in s["errors"][0]["msg"], "连着三次同一个错只记一条，次数 3")
 server.note_error("后台刷新 · 评论", "x" * 500)
@@ -269,7 +285,7 @@ n1 = len(CALLS)
 server.api_ideas_export({})
 check(len(CALLS) == n1, "导出不调接口")
 server.api_idea({"vid": "777", "remove": True})
-check(server.api_ideas({})["ideas"] == [] and server.q1("SELECT COUNT(*) AS n FROM transcripts")["n"] == 2 - 1 or True, "能移出选题库")
+check(server.api_ideas({})["ideas"] == [] and server.db.one("SELECT COUNT(*) AS n FROM transcripts")["n"] == 2 - 1 or True, "能移出选题库")
 server.api_searches({"clear": True})
 check(server.api_ideas({})["history"] == [], "搜索记录能清空")
 
@@ -287,14 +303,14 @@ r = server.api_reply({"item": "100", "cid": "1", "text": "在创作者中心 [�
 check(r["status"] == "submitted" and len(SENT) == 1 and "--yes" in SENT[0], "确认后才发出（只在假 CLI 里）")
 check(server.api_reply({"item": "100", "cid": "1", "text": "在创作者中心 [耶]", "confirmed": True})[0] == 409 and len(SENT) == 1, "同一条同样内容 24 小时内不重复发")
 for _ in range(50):
-    if server.q1("SELECT status FROM sent WHERE cid='1'")["status"] == "verified":
+    if server.db.one("SELECT status FROM sent WHERE cid='1'")["status"] == "verified":
         break
     real_sleep(0.05)
-check(server.q1("SELECT status FROM sent WHERE cid='1'")["status"] == "verified", "发完自动核对，挂上了才标「已挂上」")
+check(server.db.one("SELECT status FROM sent WHERE cid='1'")["status"] == "verified", "发完自动核对，挂上了才标「已挂上」")
 SCRIPT["comment reply"] = lambda a: {"ok": False, "error": {"code": "WRITE_OUTCOME_UNKNOWN", "message": "超时"}}
 r = server.api_reply({"item": "100", "cid": "4", "text": "会自动打标识", "confirmed": True})
 check(r["status"] == "unknown" and "先别重发" in r["message"], "结果未确认 → 状态是 unknown，提示先别重发")
-check(server.q1("SELECT COUNT(*) AS n FROM my_replies WHERE parent_cid='4'")["n"] == 0, "结果未确认的不当成「已回复」")
+check(server.db.one("SELECT COUNT(*) AS n FROM my_replies WHERE parent_cid='4'")["n"] == 0, "结果未确认的不当成「已回复」")
 check(server.api_reply({"item": "100", "cid": "4", "text": "会自动打标识", "confirmed": True})[0] == 409, "结果未确认的也挡住重复发送")
 SCRIPT["comment reply"] = lambda a: {"ok": False, "error": {"code": "FORBIDDEN", "message": "没权限"}}
 r = server.api_reply({"item": "100", "cid": "3", "text": "加油", "confirmed": True})
@@ -446,12 +462,12 @@ def wait_done(vid):
 
 
 for k in range(3):   # 再重新分析 3 次（把时间往前拨过冷却期）
-    server.x("UPDATE vc_snapshots SET ts=ts-600 WHERE vid=?", (VID,))
+    server.db.execute("UPDATE vc_snapshots SET ts=ts-600 WHERE vid=?", (VID,))
     server.api_analysis_start({"id": VID, "fresh": True})
     wait_done(VID)
 hist = server.api_analysis({"id": VID})["snapshot"]["history"]
 check(len(hist) == 3 and hist == sorted(hist, reverse=True)
-      and server.q1("SELECT COUNT(*) AS n FROM vc_snapshots WHERE vid=?", (VID,))["n"] == 3, "同一条视频只留最近 3 次快照")
+      and server.db.one("SELECT COUNT(*) AS n FROM vc_snapshots WHERE vid=?", (VID,))["n"] == 3, "同一条视频只留最近 3 次快照")
 ERR_AT["7000000000000000003"] = 0
 server.api_analysis_start({"id": "7000000000000000003"})
 check(wait_done("7000000000000000003") == "error" and "太频繁" in server.api_analysis({"id": "7000000000000000003"})["job"]["err"]
@@ -536,7 +552,7 @@ idea = [i for i in res["ideas"] if i["vid"] == S2][0]
 check(idea["analysis"]["n"] == 9 and idea["analysis"]["top"][0] == {"name": "要资源 · 问工具名", "share": 56}
       and {a["vid"] for a in res["analyses"]} == {VID, S2, "7000000000000000004"}, "选题库里带一行分析摘要；分析过的视频有清单")
 server.api_idea({"vid": S2, "remove": True})
-server.x("UPDATE vc_snapshots SET title='' WHERE vid='7000000000000000004'")
+server.db.execute("UPDATE vc_snapshots SET title='' WHERE vid='7000000000000000004'")
 server.api_analysis_title({"id": "7000000000000000004", "title": "  粘链接的那条  "})
 check(server.vc_latest("7000000000000000004")["title"] == "粘链接的那条", "粘链接分析的可以自己起名字")
 server.api_analysis_delete({"id": "7000000000000000004"})
@@ -585,7 +601,7 @@ check(r["ai"] == {**r["ai"], "configured": True, "source": "file", "tail": "WXYZ
       "存 key：只回「已设置 · 末 4 位」，不把 key 吐回来")
 private = server.SYS["private_dir"] if os.name == "nt" else stat.S_IMODE(os.stat(sp).st_mode) == 0o600
 check(private and json.load(open(sp))["deepseek_api_key"] == KEY, "key 存在当前账号的私有目录")
-check(server.q1("SELECT COUNT(*) AS n FROM kv WHERE v LIKE ?", ("%" + KEY + "%",))["n"] == 0, "key 不进数据库")
+check(server.db.one("SELECT COUNT(*) AS n FROM kv WHERE v LIKE ?", ("%" + KEY + "%",))["n"] == 0, "key 不进数据库")
 check(server.api_settings_ai({"model": "bad model!"})[0] == 400, "模型名乱写会被拒绝")
 check(server.api_settings_ai({"model": "deepseek-v4-pro"})["ai"]["model"] == "deepseek-v4-pro"
       and server.api_settings_ai({"model": ""})["ai"]["model"] == "deepseek-flash", "模型名可以改，留空就回到默认")
@@ -645,7 +661,7 @@ check(c0["quotes"] == [{"text": "普通人靠这个能赚钱吗？", "exact": Tr
 check(c1["topic"] == "<script>alert(1)</script>", "AI 返回的内容原样存成文字（网页显示时统一转义）")
 check(res["suggestions"] == [{"title": "普通人用 AI 赚到第一笔钱的 3 条路", "why": "对应赚钱的疑问"}] and "extra" not in res,
       "建议里不合格式的被丢掉，多余字段不留")
-row = server.q1("SELECT * FROM vc_ai WHERE vid=?", (S2,))
+row = server.db.one("SELECT * FROM vc_ai WHERE vid=?", (S2,))
 check(row["model"] == "deepseek-flash" and row["prompt_tokens"] == 5000 and row["completion_tokens"] == 800
       and row["cache_tokens"] == 1000 and row["sent"] == 9 and row["snapshot_id"] == server.vc_latest(S2)["id"],
       "结果和这份快照关联着存：模型名、token 用量、发了几条")
@@ -675,7 +691,7 @@ for bad, why in ((reply("这不是 json"), "不是 json"), (reply("     "), "空
 REPLY[:] = [reply(GOOD[:200], finish="length")]
 r = server.api_analysis_ai({"id": S2, "fresh": True})
 check(r[0] == 502 and "截断" in r[1]["message"], "回答被截断 → 有提示，不存")
-check(server.q1("SELECT COUNT(*) AS n FROM vc_ai WHERE vid=?", (S2,))["n"] == 1 and len(SENT) == 6, "失败的那几次都没存，每次只调了一遍")
+check(server.db.one("SELECT COUNT(*) AS n FROM vc_ai WHERE vid=?", (S2,))["n"] == 1 and len(SENT) == 6, "失败的那几次都没存，每次只调了一遍")
 REPLY[:] = [reply(GOOD.replace("大家最关心", "重新总结："))]
 r = server.api_analysis_ai({"id": S2, "fresh": True})
 check(r["cached"] is False and r["ai"]["result"]["conclusion"].startswith("重新总结：")
@@ -685,7 +701,7 @@ lines = big[0][1]["content"].split("\n")
 nums = [int(l[1:l.index("]")]) for l in lines if l.startswith("[")]
 check(len(big[1]) == 200 and nums == sorted(nums, reverse=True) and nums[0] == 1000, "评论多的时候只发点赞最高的 200 条")
 check(server.api_analysis_ai({"id": "7000000000000000009"})[0] == 404, "没分析过的视频不能直接 AI 总结")
-server.x("UPDATE vc_snapshots SET ts=ts-600 WHERE vid=?", (S2,))
+server.db.execute("UPDATE vc_snapshots SET ts=ts-600 WHERE vid=?", (S2,))
 server.api_analysis_start({"id": S2, "fresh": True})
 wait_done(S2)
 check(server.api_analysis({"id": S2})["ai"] is None, "重新拉了评论以后，旧的 AI 总结不会冒充新数据的结论")
@@ -767,7 +783,7 @@ def run_task(kind, params, wait=True):
         if not wait or tid not in server.AN_LIVE:
             break
         time.sleep(0.02)
-    return dict(server.q1("SELECT * FROM an_tasks WHERE id=?", (tid,)))
+    return dict(server.db.one("SELECT * FROM an_tasks WHERE id=?", (tid,)))
 
 
 est = server.api_an_estimate({"kind": "radar", "params": {"keywords": "AI", "days": 7, "n": 30}})["estimate"]
@@ -873,8 +889,8 @@ for _ in range(300):
     if not server.AN_LIVE:
         break
     time.sleep(0.02)
-check(server.q1("SELECT state FROM an_tasks WHERE id=?", (t2,))["state"] == "cancelled" and server.api_an_cancel({"id": tid})[0] == 404
-      and server.q1("SELECT state, report_id FROM an_tasks WHERE id=?", (tid,))[:] == ("cancelled", None),
+check(server.db.one("SELECT state FROM an_tasks WHERE id=?", (t2,))["state"] == "cancelled" and server.api_an_cancel({"id": tid})[0] == 404
+      and server.db.one("SELECT state, report_id FROM an_tasks WHERE id=?", (tid,))[:] == ("cancelled", None),
       "正在跑的、排着队的任务都可以取消，取消了就不出报告；已经结束的再取消会被告知")
 
 server.api_settings_save({"basket": ["AI", "科技", "财经"]})
@@ -889,7 +905,7 @@ B = {b.get("title") or b["t"]: b for b in rep["blocks"]}
 check(est["cli"] == 3 and est["ai"] == 1 and t["state"] == "done" and len(CALLS) - n2 == 3 and t["ai_calls"] == 1
       and all(c[c.index("--publish-time") + 1] == "1" for c in CALLS[n2:]), "大盘风向：3 个大类各搜一页（近 1 天、最多点赞），1 次 AI")
 check(rep["title"].startswith("大盘风向：") and rep["kind_name"] == "大盘风向"
-      and server.q1("SELECT title FROM an_reports WHERE id=?", (rep["id"],))["title"].startswith("大盘风向："),
+      and server.db.one("SELECT title FROM an_reports WHERE id=?", (rep["id"],))["title"].startswith("大盘风向："),
       "新生成的大盘风向报告：标题和类型名都用新名字")
 check([r["name"] for r in B["各大类今天的点赞量"]["rows"]] == ["AI", "科技", "财经"] or len(B["各大类今天的点赞量"]["rows"]) == 3, "各大类的点赞量是数出来的")
 check(len(B["今天的注意力在哪"]["items"][0]["vids"]) == 2 and [i["title"] for i in B["各大类在聊什么"]["items"]] == ["AI"]
@@ -901,15 +917,15 @@ check(len(server.AN_LIVE) == live0, "「每天一次」默认关：后台不会�
 server.api_settings_save({"pulse_daily": True})
 server.pulse_daily()
 check(len(server.AN_LIVE) == live0, "开了「每天一次」，但 24 小时内刚跑过，也不会再跑")
-server.x("UPDATE an_reports SET ts=ts-90000 WHERE kind='pulse'")
-server.x("UPDATE an_tasks SET created=created-90000 WHERE kind='pulse'")
+server.db.execute("UPDATE an_reports SET ts=ts-90000 WHERE kind='pulse'")
+server.db.execute("UPDATE an_tasks SET created=created-90000 WHERE kind='pulse'")
 server.pulse_daily()
 for _ in range(300):
     if not server.AN_LIVE:
         break
     time.sleep(0.02)
-check(server.q1("SELECT COUNT(*) AS n FROM an_reports WHERE kind='pulse'")["n"] == 2
-      and any(b.get("title") == "和上一次比" for b in server.api_an_report({"id": server.q1("SELECT MAX(id) AS i FROM an_reports")["i"]})["blocks"]),
+check(server.db.one("SELECT COUNT(*) AS n FROM an_reports WHERE kind='pulse'")["n"] == 2
+      and any(b.get("title") == "和上一次比" for b in server.api_an_report({"id": server.db.one("SELECT MAX(id) AS i FROM an_reports")["i"]})["blocks"]),
       "开了而且超过一天：自己排一次；第二次报告有「和上一次比」")
 server.api_settings_save({"pulse_daily": False})
 
@@ -958,7 +974,7 @@ check({r["kind"] for r in br["reports"]} == {"radar", "bench", "mine", "pulse"} 
       "首页简报：四类分析各带最近一份报告的要点")
 # 这两个页面改过名：库里早先按旧名字存下的报告不改，给出去（接口、导出的 Markdown、文件名）时换成新名字
 old_blob = json.dumps({"blocks": [{"t": "note", "text": "旧报告"}], "videos": {}}, ensure_ascii=False)
-old_ids = [server.x("INSERT INTO an_reports(kind, key, title, ts, params, data, cli_calls, ai_calls) VALUES(?,?,?,?,?,?,0,0)",
+old_ids = [server.db.execute("INSERT INTO an_reports(kind, key, title, ts, params, data, cli_calls, ai_calls) VALUES(?,?,?,?,?,?,0,0)",
                     (k, key, title, 1795000000, "{}", old_blob))
            for k, key, title in (("mine", "账号", "我的账号：11-29 09:21"), ("pulse", "大盘", "注意力雷达：11-29 21:05"))]
 exp = [server.api_an_report_export({"id": i}) for i in old_ids]
@@ -967,16 +983,16 @@ check(exp[0]["markdown"].startswith("# 我的观众：11-29 09:21\n") and "- 类
       and not any(w in e["markdown"] + e["filename"] for e in exp for w in ("我的账号", "注意力雷达")),
       "旧名字存下的报告：导出的 Markdown 标题、类型、文件名都换成新名字")
 check([server.api_an_report({"id": i})["title"] for i in old_ids] == ["我的观众：11-29 09:21", "大盘风向：11-29 21:05"]
-      and [server.q1("SELECT title FROM an_reports WHERE id=?", (i,))["title"] for i in old_ids] == ["我的账号：11-29 09:21", "注意力雷达：11-29 21:05"]
+      and [server.db.one("SELECT title FROM an_reports WHERE id=?", (i,))["title"] for i in old_ids] == ["我的账号：11-29 09:21", "注意力雷达：11-29 21:05"]
       and server.show_title("赛道雷达：我的账号怎么做") == "赛道雷达：我的账号怎么做" and server.show_title(None) == "",
       "接口给出去的标题也换成新名字；库里存的原样没动；旧名字不在开头的不会被误改")
 for i in old_ids:
-    server.x("DELETE FROM an_reports WHERE id=?", (i,))
+    server.db.execute("DELETE FROM an_reports WHERE id=?", (i,))
 server.api_an_report_delete({"id": rep["id"]})
 check(server.api_an_report({"id": rep["id"]})[0] == 404, "报告可以删")
-server.x("INSERT INTO an_tasks(kind, params, state, label, created) VALUES('radar', '{}', 'running', 'x', 1)")
+server.db.execute("INSERT INTO an_tasks(kind, params, state, label, created) VALUES('radar', '{}', 'running', 'x', 1)")
 server.an_boot()
-check(server.q1("SELECT state, err FROM an_tasks WHERE created=1")["err"] == "看板重启了，这次没跑完", "看板重启时，上次没跑完的任务会被标出来")
+check(server.db.one("SELECT state, err FROM an_tasks WHERE created=1")["err"] == "看板重启了，这次没跑完", "看板重启时，上次没跑完的任务会被标出来")
 server.api_settings_ai({"key": KEY})
 
 print("13. HTTP：只认本机 + 令牌 + 来源，带安全响应头")
@@ -1261,7 +1277,7 @@ check(st["works"] == [] and st["followers"]["current"] is None and st["me"] == {
       and st["sys"]["calls_today"] == 0, "空库上总览接口正常：没有作品、没有粉丝数，只有 6 条通用的常用回复")
 cfg = server.api_settings({})
 check(cfg["settings"]["positioning"] == "" and cfg["settings"]["brands"] == [] and cfg["ai"]["configured"] is False
-      and server.SEED_LABELS == {} and server.q1("SELECT COUNT(*) AS n FROM works")["n"] == 0, "没有预置任何人的定位、合作品牌、作品名")
+      and server.SEED_LABELS == {} and server.db.one("SELECT COUNT(*) AS n FROM works")["n"] == 0, "没有预置任何人的定位、合作品牌、作品名")
 src_all = "".join(open(os.path.join(PROJECT, f), encoding="utf-8").read() for f in
                   ("server.py", "static/app.js", "static/analysis.js", "static/index.html", "static/style.css", "static/mask.js", "static/motion.js", "static/world.js"))
 # 个人信息检查：要拦的词不能明文写在这里（这个文件也会开源），所以只存它们的指纹，拿每个文件里所有同样长度的片段去比。
@@ -1307,7 +1323,7 @@ server.FORCE.clear()
 su = server.api_setup({})
 check(su["steps"]["cli"] is True and su["cli_version"] == "0.0.39" and server.CLI == fake_cli and server.FORCE == set(server.TASK_ORDER),
       "装好 CLI 后点「重新检测」：能找到，并且马上安排拉一遍数据")
-server.kv_set("auth", {"logged_in": True})
+server.db.set("auth", {"logged_in": True})
 check(server.api_setup({})["done"] is True, "扫码登录后，必需的两步完成；key 和定位可以跳过")
 server.api_settings_ai({"key": KEY})
 server.api_settings_save({"positioning": "做家常菜教程的博主"})
@@ -1338,9 +1354,9 @@ pages = [{"ItemIds": ["201", "200"], "HasMore": True, "Cursor": 50},
          {"ItemIds": ["200", "199"], "HasMore": False}]
 with patch.object(server.GATE, "run", side_effect=[wrap(p) for p in pages]) as page_call:
     check(server.task_works()[0] and page_call.call_args.args[0][-2:] == ["--max-time", "50"]
-          and server.q1("SELECT ord FROM works WHERE item_id='199'")[0] == 2, "历史作品翻到末页，跨页重复编号只计一次")
+          and server.db.one("SELECT ord FROM works WHERE item_id='199'")[0] == 2, "历史作品翻到末页，跨页重复编号只计一次")
 with patch.object(server.GATE, "run", side_effect=[wrap(pages[0]), wrap(pages[0])]):
-    check(not server.task_works()[0] and server.q1("SELECT ord FROM works WHERE item_id='199'")[0] == 2,
+    check(not server.task_works()[0] and server.db.one("SELECT ord FROM works WHERE item_id='199'")[0] == 2,
           "游标重复会保留上一份完整记录")
 server.store_page("199", [cmt("99", "这个怎么用", "观众甲")], "", now)
 payload = {"item": "199", "cid": "99", "text": "看第二步", "confirmed": True}
@@ -1376,10 +1392,10 @@ for site, action, files, receipt in [
     with patch.object(bridge, "launcher", return_value=["opencli"]), patch.object(bridge, "command", return_value=[{"status": receipt}]) as submit:
         check(bool(bridge.submit(metadata, files)["message"]) and submit.call_count == 1
               and submit.call_args.kwargs["write"], f"{site} {action} 用模拟平台回执验证，只提交一次")
-server.kv_set("opencli:last_profile", "xhs-test")
+server.db.set("opencli:last_profile", "xhs-test")
 iid = "abc" * 8
-server.kv_set("opencli:xhs-test:xiaohongshu", {"items": [{"id": iid, "title": "测试笔记", "comments": "1"}]})
-server.kv_set(f"xhs:comments:xhs-test:{iid}", {"rows": [{"cid": "def" * 8, "parent": "", "nick": "观众", "text": "怎么做？",
+server.db.set("opencli:xhs-test:xiaohongshu", {"items": [{"id": iid, "title": "测试笔记", "comments": "1"}]})
+server.db.set(f"xhs:comments:xhs-test:{iid}", {"rows": [{"cid": "def" * 8, "parent": "", "nick": "观众", "text": "怎么做？",
               "uid": "fixture", "is_me": False, "digg": 0}], "total": 1, "synced_at": now})
 xpayload = {"item": iid, "cid": "def" * 8, "text": "示例回复"}
 with patch.object(server, "xhs_command", side_effect=[{"status": "ready"}, {"status": "unknown"}]) as cmd:
@@ -1406,7 +1422,7 @@ with patch.object(server, "find_cli", side_effect=AssertionError("OpenCLI 看板
 items = [{"aweme_id": "199", "published_at": 10}, {"aweme_id": "202", "published_at": 11}]
 with patch.object(bridge, "read_items", return_value={"items": items}):
     check(server.task_works()[0] and server.recent_items()[:2] == ["202", "199"]
-          and server.q1("SELECT ord FROM works WHERE item_id='201'")[0] >= 999,
+          and server.db.one("SELECT ord FROM works WHERE item_id='201'")[0] >= 999,
           "自动刷新采用浏览器的完整目录，保留历史作品并更新最近作品顺序")
 
 wx = server.weixin_drafts

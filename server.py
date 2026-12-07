@@ -45,6 +45,7 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import platform_bridge
+    from storage import Store, restrict_mode
     import weixin_drafts
 finally:
     sys.path.pop(0)
@@ -110,58 +111,6 @@ COLD_EVERY = 1800     # 其余几条 30 分钟刷一次，少调点接口
 COMMENT_CAP = 400     # 每条作品最多拉多少条一级评论
 # 用户在网页里起的作品名优先。浏览器读到的标题另外保存。
 SEED_LABELS = {}
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT, ts INTEGER);
-CREATE TABLE IF NOT EXISTS followers (ts INTEGER PRIMARY KEY, count INTEGER);
-CREATE TABLE IF NOT EXISTS works (item_id TEXT PRIMARY KEY, created INTEGER, label TEXT, first_comment INTEGER,
-    total INTEGER, polled INTEGER, seen INTEGER DEFAULT 0, ord INTEGER DEFAULT 999);
-CREATE TABLE IF NOT EXISTS comment_totals (item_id TEXT, ts INTEGER, total INTEGER, PRIMARY KEY (item_id, ts));
-CREATE TABLE IF NOT EXISTS comments (cid TEXT PRIMARY KEY, item_id TEXT, text TEXT, digg INTEGER, ctime INTEGER,
-    nick TEXT, avatar TEXT, reply_n INTEGER, first_seen INTEGER, is_me INTEGER DEFAULT 0);
-CREATE INDEX IF NOT EXISTS idx_comments_item ON comments(item_id);
-CREATE TABLE IF NOT EXISTS my_replies (parent_cid TEXT, text TEXT, ts INTEGER, item_id TEXT, source TEXT,
-    PRIMARY KEY (parent_cid, text));
-CREATE TABLE IF NOT EXISTS sent (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, item_id TEXT, cid TEXT,
-    text TEXT, status TEXT, detail TEXT);
-CREATE TABLE IF NOT EXISTS followups (cid TEXT PRIMARY KEY, item_id TEXT, note TEXT, ts INTEGER, done INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT UNIQUE, uses INTEGER DEFAULT 0,
-    ts INTEGER, last_used INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS ideas (id INTEGER PRIMARY KEY AUTOINCREMENT, vid TEXT UNIQUE, kind TEXT, title TEXT,
-    author TEXT, likes INTEGER, duration INTEGER, ctime INTEGER, link TEXT, cover TEXT, note TEXT, keyword TEXT,
-    ts INTEGER);
-CREATE TABLE IF NOT EXISTS transcripts (vid TEXT PRIMARY KEY, text TEXT, chars INTEGER, ts INTEGER);
-CREATE TABLE IF NOT EXISTS searches (id INTEGER PRIMARY KEY AUTOINCREMENT, q TEXT, kind TEXT, sort TEXT, period TEXT,
-    n INTEGER, ts INTEGER);
-CREATE TABLE IF NOT EXISTS cli_calls (day TEXT, cmd TEXT, n INTEGER DEFAULT 0, fail INTEGER DEFAULT 0,
-    secs REAL DEFAULT 0, PRIMARY KEY (day, cmd));
-CREATE TABLE IF NOT EXISTS errors (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, src TEXT, msg TEXT,
-    n INTEGER DEFAULT 1);
-CREATE TABLE IF NOT EXISTS vc_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, vid TEXT, ts INTEGER, total INTEGER,
-    fetched INTEGER, title TEXT, author TEXT, link TEXT, likes INTEGER, note TEXT, data TEXT);
-CREATE INDEX IF NOT EXISTS idx_vc_vid ON vc_snapshots(vid, ts);
-CREATE TABLE IF NOT EXISTS vc_ai (id INTEGER PRIMARY KEY AUTOINCREMENT, snapshot_id INTEGER, vid TEXT, ts INTEGER,
-    model TEXT, prompt_tokens INTEGER, completion_tokens INTEGER, cache_tokens INTEGER, cost REAL, sent INTEGER,
-    data TEXT);
-CREATE INDEX IF NOT EXISTS idx_vc_ai_snap ON vc_ai(snapshot_id, ts);
-CREATE TABLE IF NOT EXISTS an_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, params TEXT, state TEXT,
-    step INTEGER DEFAULT 0, steps INTEGER DEFAULT 0, label TEXT, cli_calls INTEGER DEFAULT 0, ai_calls INTEGER DEFAULT 0,
-    prompt_tokens INTEGER DEFAULT 0, completion_tokens INTEGER DEFAULT 0, cost REAL, err TEXT, report_id INTEGER,
-    created INTEGER, started INTEGER, finished INTEGER);
-CREATE TABLE IF NOT EXISTS an_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT, title TEXT, ts INTEGER,
-    params TEXT, data TEXT, cli_calls INTEGER, ai_calls INTEGER, prompt_tokens INTEGER, completion_tokens INTEGER,
-    cost REAL, models TEXT);
-CREATE INDEX IF NOT EXISTS idx_an_reports ON an_reports(kind, key, ts);
-CREATE TABLE IF NOT EXISTS vid_cache (vid TEXT PRIMARY KEY, title TEXT, author TEXT, likes INTEGER, duration INTEGER,
-    ctime INTEGER, link TEXT, cover TEXT, text TEXT, ts INTEGER);
-CREATE TABLE IF NOT EXISTS vid_ai (vid TEXT PRIMARY KEY, ts INTEGER, model TEXT, data TEXT);
-CREATE TABLE IF NOT EXISTS search_cache (key TEXT PRIMARY KEY, ts INTEGER, data TEXT);
-CREATE TABLE IF NOT EXISTS cm_cache (vid TEXT PRIMARY KEY, ts INTEGER, data TEXT);
-"""
-# 老库升级：只加列，不删不改。启动时自动补上。
-ADD_COLUMNS = [("comments", "uid", "TEXT"), ("works", "source_title", "TEXT")]
-SEED_SNIPPETS = ["[耶]", "[爱心]", "[捂脸]", "[呲牙]", "感谢感谢", "哈哈哈"]
-
 
 def log(*a):
     try:
@@ -332,40 +281,15 @@ def first_url(o):
 
 
 # ---------------------------------------------------------------- DB
-_dblock = threading.RLock()
-CONN = None
+db = Store()
 
 
 def db_init():
-    global CONN
     os.makedirs(DATA_DIR, exist_ok=True)
-    try:
-        os.chmod(DATA_DIR, 0o700)  # 评论等数据（含 -wal / -shm 临时文件）只给自己读
-    except OSError:
-        pass
-    if IS_WIN and not DEMO:   # Windows 上面那句 chmod 拦不住别的账号，另用系统自带的 icacls 收紧（演示用的临时文件夹不用管）
+    restrict_mode(DATA_DIR, 0o700)
+    if IS_WIN and not DEMO:
         SYS["private_dir"] = win_private_dir(DATA_DIR)
-    CONN = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
-    CONN.row_factory = sqlite3.Row
-    with _dblock:
-        CONN.execute("PRAGMA journal_mode=WAL")
-        CONN.executescript(SCHEMA)
-        for table, col, ctype in ADD_COLUMNS:
-            if col not in {r["name"] for r in CONN.execute(f"PRAGMA table_info({table})")}:
-                CONN.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ctype}")
-        if not CONN.execute("SELECT 1 FROM kv WHERE k='snippets_seeded'").fetchone():
-            now = int(time.time())
-            CONN.executemany("INSERT OR IGNORE INTO snippets(text, ts) VALUES(?, ?)", [(t, now) for t in SEED_SNIPPETS])
-            CONN.execute("INSERT OR REPLACE INTO kv(k, v, ts) VALUES('snippets_seeded', '1', ?)", (now,))
-        CONN.commit()
-        try:  # 把上次运行攒在 -wal 临时文件里的数据并回 dashboard.db，只备份这一个文件也不会丢
-            CONN.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.Error:
-            pass
-    try:
-        os.chmod(DB_PATH, 0o600)  # 评论等数据只给自己读
-    except OSError:
-        pass
+    db.open(DB_PATH)
 
 
 def win_private_dir(path):
@@ -398,40 +322,8 @@ def win_private_dir(path):
     return r.returncode == 0
 
 
-def q(sql, args=()):
-    with _dblock:
-        return CONN.execute(sql, args).fetchall()
-
-
-def q1(sql, args=()):
-    rows = q(sql, args)
-    return rows[0] if rows else None
-
-
-def x(sql, args=()):
-    with _dblock:
-        cur = CONN.execute(sql, args)
-        CONN.commit()
-        return cur.lastrowid
-
-
-def xmany(sql, seq):
-    with _dblock:
-        CONN.executemany(sql, seq)
-        CONN.commit()
-
-
-def kv_get(k, default=None):
-    r = q1("SELECT v FROM kv WHERE k=?", (k,))
-    return json.loads(r["v"]) if r else default
-
-
-def kv_set(k, v):
-    x("INSERT OR REPLACE INTO kv(k, v, ts) VALUES(?,?,?)", (k, json.dumps(v, ensure_ascii=False), int(time.time())))
-
-
 def my_nick():
-    return (kv_get("profile") or {}).get("nickname") or ""
+    return (db.get("profile") or {}).get("nickname") or ""
 
 
 # ---------------------------------------------------------------- 调用计数 / 错误记录
@@ -444,13 +336,13 @@ def note_error(src, msg):
     msg = " ".join(str(msg or "").split())[:300] or "没有错误信息"
     now = int(time.time())
     try:
-        with _dblock:
-            last = q1("SELECT id, src, msg FROM errors ORDER BY id DESC LIMIT 1")
+        with db.transaction():
+            last = db.one("SELECT id, src, msg FROM errors ORDER BY id DESC LIMIT 1")
             if last and last["src"] == src and last["msg"] == msg:
-                x("UPDATE errors SET ts=?, n=n+1 WHERE id=?", (now, last["id"]))
+                db.execute("UPDATE errors SET ts=?, n=n+1 WHERE id=?", (now, last["id"]))
             else:
-                x("INSERT INTO errors(ts, src, msg, n) VALUES(?,?,?,1)", (now, src, msg))
-                x("DELETE FROM errors WHERE id <= (SELECT MAX(id) FROM errors) - 100")
+                db.execute("INSERT INTO errors(ts, src, msg, n) VALUES(?,?,?,1)", (now, src, msg))
+                db.execute("DELETE FROM errors WHERE id <= (SELECT MAX(id) FROM errors) - 100")
     except Exception:  # noqa: BLE001  记不上就算了，别影响正事
         pass
 
@@ -459,7 +351,7 @@ def note_call(args, d):
     """每跑完一条 CLI 命令记一笔：哪天、哪条命令、成没成。只记数，不记内容。"""
     try:
         ok = biz_ok(d)
-        x("""INSERT INTO cli_calls(day, cmd, n, fail, secs) VALUES(?,?,1,?,?)
+        db.execute("""INSERT INTO cli_calls(day, cmd, n, fail, secs) VALUES(?,?,1,?,?)
              ON CONFLICT(day, cmd) DO UPDATE SET n=n+1, fail=fail+excluded.fail, secs=secs+excluded.secs""",
           (time.strftime("%Y-%m-%d"), cmd_key(args), 0 if ok else 1, float(d.get("_secs") or 0)))
         if not ok:
@@ -496,7 +388,7 @@ _browser_account = {}
 
 
 def board_profile():
-    return kv_get("opencli:last_profile") if CONN is not None and not DEMO else None
+    return db.get("opencli:last_profile") if db.ready and not DEMO else None
 
 
 def monitor_cli(args, user=False):
@@ -516,7 +408,7 @@ def missing_monitor_command(args):
 
 
 def browser_read(command_args, *, local_metrics=False, write=False):
-    profile = kv_get("opencli:last_profile")
+    profile = db.get("opencli:last_profile")
     if not profile:
         entries = platform_bridge.profiles()["profiles"]
         preferred = next((entry for entry in entries if entry["default"]), None)
@@ -540,7 +432,7 @@ def metric_count(value):
 
 
 def browser_profile():
-    current = kv_get("opencli:last_profile")
+    current = db.get("opencli:last_profile")
     if _browser_account.get("preferred") == current and time.monotonic() - _browser_account.get("ts", -60) < 40:
         return _browser_account["data"]
     rows = browser_read(["tzfilm-douyin", "profile"], local_metrics=True)
@@ -559,16 +451,16 @@ def task_auth():
         try:
             browser_profile()
         except platform_bridge.BridgeError as exc:
-            kv_set("auth", {"provider": "opencli", "logged_in": False, "message": str(exc)})
+            db.set("auth", {"provider": "opencli", "logged_in": False, "message": str(exc)})
             return False, str(exc)
         STATE.update(auth_needed=False, auth_error="")
-        kv_set("auth", {"provider": "opencli", "logged_in": True})
+        db.set("auth", {"provider": "opencli", "logged_in": True})
         return True, ""
     d = GATE.run(["auth", "status"])
     if not d.get("ok"):
         return False, err_text(d)
     a = inner(d)
-    kv_set("auth", {k: a.get(k) for k in ("logged_in", "credential_status", "expires_at", "token_expired",
+    db.set("auth", {k: a.get(k) for k in ("logged_in", "credential_status", "expires_at", "token_expired",
                                            "reauthorization_required")})
     if a.get("logged_in") is False and a.get("credential_status") == "missing":
         STATE["auth_needed"] = True
@@ -582,14 +474,14 @@ def task_profile():
         if missing_monitor_command(("user", "profile")):
             try:
                 data = browser_profile()
-                cached = kv_get("profile") or {}
-                kv_set("profile", {**cached, **{key: value for key, value in data.items() if value is not None}})
+                cached = db.get("profile") or {}
+                db.set("profile", {**cached, **{key: value for key, value in data.items() if value is not None}})
                 return True, ""
             except platform_bridge.BridgeError as error:
                 return False, str(error)
         return False, err_text(d)
     u = (body(d) or {}).get("UserInfo") or {}
-    kv_set("profile", {
+    db.set("profile", {
         "nickname": u.get("Nickname"), "avatar": first_url(u.get("AvatarLarger")), "signature": u.get("Signature"),
         "followers": u.get("FollowerCount"), "following": u.get("FollowingCount"),
         "likes": u.get("TotalFavorited"), "works": u.get("AwemeCount"), "ts": int(time.time()),
@@ -610,7 +502,7 @@ def task_followers():
         return False, err_text(d)
     if n is None:
         return False, "粉丝数返回格式不对"
-    x("INSERT OR REPLACE INTO followers(ts, count) VALUES(?, ?)", (int(time.time()), n))
+    db.execute("INSERT OR REPLACE INTO followers(ts, count) VALUES(?, ?)", (int(time.time()), n))
     return True, ""
 
 
@@ -646,7 +538,7 @@ def task_works():
         if not nxt or (cursor is not None and nxt >= cursor):
             return False, "抖音作品列表分页中断，保留上次完整记录。"
         cursor = nxt
-    xmany("""INSERT INTO works(item_id,created,label,ord,source_title,total) VALUES(?,?,?,?,?,?)
+    db.executemany("""INSERT INTO works(item_id,created,label,ord,source_title,total) VALUES(?,?,?,?,?,?)
              ON CONFLICT(item_id) DO UPDATE SET ord=excluded.ord,created=excluded.created,
              source_title=COALESCE(excluded.source_title,works.source_title),
              total=COALESCE(excluded.total,works.total)""", records.values())
@@ -654,7 +546,7 @@ def task_works():
 
 
 def recent_items():
-    return [r["item_id"] for r in q("SELECT item_id FROM works ORDER BY ord ASC, created DESC LIMIT ?", (RECENT_WORKS,))]
+    return [r["item_id"] for r in db.query("SELECT item_id FROM works ORDER BY ord ASC, created DESC LIMIT ?", (RECENT_WORKS,))]
 
 
 def store_page(iid, cs, me, now):
@@ -673,13 +565,13 @@ def store_page(iid, cs, me, now):
         for r in reps:
             if me and (r.get("user") or {}).get("nickname") == me:
                 mine.append((cid, r.get("text") or "", int(r.get("create_time") or now), iid, "list"))
-    xmany("""INSERT INTO comments(cid,item_id,text,digg,ctime,nick,avatar,reply_n,first_seen,is_me,uid)
+    db.executemany("""INSERT INTO comments(cid,item_id,text,digg,ctime,nick,avatar,reply_n,first_seen,is_me,uid)
              VALUES(?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(cid) DO UPDATE SET text=excluded.text, digg=excluded.digg, reply_n=excluded.reply_n,
                nick=excluded.nick, avatar=excluded.avatar,
                uid=COALESCE(NULLIF(excluded.uid, ''), comments.uid)""", rows)
     if mine:
-        xmany("""INSERT INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)
+        db.executemany("""INSERT INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)
                  ON CONFLICT(parent_cid,text) DO UPDATE SET source='list',ts=excluded.ts""", mine)
 
 
@@ -700,7 +592,7 @@ def comment_page(args, user=False):
 
 def refresh_comments(iid):
     me = my_nick()
-    had = q1("SELECT COUNT(*) AS n FROM comments WHERE item_id=?", (iid,))["n"]
+    had = db.one("SELECT COUNT(*) AS n FROM comments WHERE item_id=?", (iid,))["n"]
     now = int(time.time())
     cursor, fetched, total, err, first_ct = "0", 0, None, "", None
     while fetched < COMMENT_CAP:
@@ -726,14 +618,14 @@ def refresh_comments(iid):
             break
         cursor = nxt
     if fetched or total is not None:
-        x("UPDATE works SET total=COALESCE(?,total), polled=? WHERE item_id=?", (total, now, iid))
+        db.execute("UPDATE works SET total=COALESCE(?,total), polled=? WHERE item_id=?", (total, now, iid))
         if first_ct:
-            x("""UPDATE works SET first_comment = CASE WHEN first_comment IS NULL OR first_comment > ? THEN ?
+            db.execute("""UPDATE works SET first_comment = CASE WHEN first_comment IS NULL OR first_comment > ? THEN ?
                  ELSE first_comment END WHERE item_id=?""", (first_ct, first_ct, iid))
         if total is not None:
-            x("INSERT OR REPLACE INTO comment_totals(item_id, ts, total) VALUES(?,?,?)", (iid, now, total))
+            db.execute("INSERT OR REPLACE INTO comment_totals(item_id, ts, total) VALUES(?,?,?)", (iid, now, total))
         if had == 0:  # 第一次拉这条：已有评论都算看过，之后来的才算「新」
-            x("UPDATE works SET seen=? WHERE item_id=?", (now + 1, iid))
+            db.execute("UPDATE works SET seen=? WHERE item_id=?", (now + 1, iid))
     return (not err), err
 
 
@@ -752,7 +644,7 @@ def task_comments():
         return False, "还没有作品列表"
     for n, iid in enumerate(items):
         if n >= HOT_WORKS:
-            w = q1("SELECT polled FROM works WHERE item_id=?", (iid,))
+            w = db.one("SELECT polled FROM works WHERE item_id=?", (iid,))
             if w and w["polled"] and time.time() - w["polled"] < COLD_EVERY:
                 continue
         ok, err = refresh_comments(iid)
@@ -783,7 +675,7 @@ def task_myreplies():
                  str(c.get("aweme_id") or ""), "history")
                 for c in cs if str(c.get("reply_id") or "0") != "0"]
         if rows:
-            xmany("INSERT OR IGNORE INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)", rows)
+            db.executemany("INSERT OR IGNORE INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)", rows)
         got += len(cs)
         cur = b.get("cursor")
         try:
@@ -814,7 +706,7 @@ def task_avatar():
     if biz_ok(d):
         b = body(d) or {}
         out["voice"] = {"status": b.get("generate_status"), "has": b.get("has_avatar_voice")}
-    kv_set("avatar", out)
+    db.set("avatar", out)
     return "biz" in out, out.get("biz_err", "")
 
 
@@ -848,8 +740,8 @@ def pulse_daily():
         return
     if any(t.kind == "pulse" for t in AN_LIVE.values()):
         return
-    r = q1("SELECT MAX(ts) AS ts FROM an_reports WHERE kind='pulse'")
-    f = q1("SELECT MAX(created) AS ts FROM an_tasks WHERE kind='pulse'")
+    r = db.one("SELECT MAX(ts) AS ts FROM an_reports WHERE kind='pulse'")
+    f = db.one("SELECT MAX(created) AS ts FROM an_tasks WHERE kind='pulse'")
     if time.time() - max((r["ts"] or 0), (f["ts"] or 0)) >= 86400:
         an_enqueue("pulse", {"keywords": settings_get()["basket"]})
 
@@ -906,7 +798,7 @@ _TOPIC_CACHE = {"src": None, "comp": []}
 
 
 def get_topics():
-    t = kv_get("topics")
+    t = db.get("topics")
     return t if isinstance(t, list) and t else DEFAULT_TOPICS
 
 
@@ -925,11 +817,11 @@ def topics_compiled():
 
 def my_reply_map():
     return {r["parent_cid"]: r["text"] for r in
-            q("SELECT parent_cid, text, MAX(ts) FROM my_replies GROUP BY parent_cid")}
+            db.query("SELECT parent_cid, text, MAX(ts) FROM my_replies GROUP BY parent_cid")}
 
 
 def followup_set():
-    return {r["cid"] for r in q("SELECT cid FROM followups WHERE done=0")}
+    return {r["cid"] for r in db.query("SELECT cid FROM followups WHERE done=0")}
 
 
 def classify(rows, seen, my_map, follows, comp=None):
@@ -963,9 +855,9 @@ def analyze():
     """把库里所有评论打好标签，返回 {作品 ID: [评论…]}。
     铁粉 = 在 2 条以上作品下留过言的人（疑似批量的不算）。认人优先用抖音给的用户 ID，老数据没有 ID 的按昵称认。"""
     my_map, follows, comp = my_reply_map(), followup_set(), topics_compiled()
-    seen = {w["item_id"]: w["seen"] for w in q("SELECT item_id, seen FROM works")}
+    seen = {w["item_id"]: w["seen"] for w in db.query("SELECT item_id, seen FROM works")}
     by_item = {}
-    for r in q("SELECT * FROM comments"):
+    for r in db.query("SELECT * FROM comments"):
         by_item.setdefault(r["item_id"], []).append(r)
     out = {iid: classify(rows, seen.get(iid) or 0, my_map, follows, comp) for iid, rows in by_item.items()}
     nick_uid = {}
@@ -999,7 +891,7 @@ def public(c):
 def follower_series():
     """粉丝曲线：最近 7 天每 10 分钟一个点全留；更早的每小时留一个，免得越攒越大。"""
     now = int(time.time())
-    rows = [(r["ts"], r["count"]) for r in q("SELECT ts, count FROM followers ORDER BY ts")]
+    rows = [(r["ts"], r["count"]) for r in db.query("SELECT ts, count FROM followers ORDER BY ts")]
     out, last_hour = [], None
     for ts, c in rows:
         if ts >= now - 7 * 86400:
@@ -1038,11 +930,11 @@ LOCAL_CMDS = ("auth status",)   # 这些命令只读本机、不联网，不算�
 def sys_info():
     day = time.strftime("%Y-%m-%d")
     marks = ",".join("?" * len(LOCAL_CMDS))
-    calls = [dict(r) for r in q(f"""SELECT cmd, n, fail, secs FROM cli_calls WHERE day=? AND cmd NOT IN ({marks})
+    calls = [dict(r) for r in db.query(f"""SELECT cmd, n, fail, secs FROM cli_calls WHERE day=? AND cmd NOT IN ({marks})
                                    ORDER BY n DESC""", (day,) + LOCAL_CMDS)]
-    hist = [dict(r) for r in q(f"""SELECT day, SUM(n) AS n, SUM(fail) AS fail FROM cli_calls WHERE cmd NOT IN ({marks})
+    hist = [dict(r) for r in db.query(f"""SELECT day, SUM(n) AS n, SUM(fail) AS fail FROM cli_calls WHERE cmd NOT IN ({marks})
                                   GROUP BY day ORDER BY day DESC LIMIT 7""", LOCAL_CMDS)]
-    errs = [dict(r) for r in q("SELECT ts, src, msg, n FROM errors ORDER BY ts DESC, id DESC LIMIT 8")]
+    errs = [dict(r) for r in db.query("SELECT ts, src, msg, n FROM errors ORDER BY ts DESC, id DESC LIMIT 8")]
     return {"provider": "opencli" if board_profile() else "official",
             "cli_version": SYS["cli_version"], "started": STARTED, "calls_today": sum(c["n"] for c in calls),
             "fails_today": sum(c["fail"] for c in calls), "calls": calls[:8], "history": hist, "errors": errs}
@@ -1050,7 +942,7 @@ def sys_info():
 
 def api_state(_qs):
     now = int(time.time())
-    prof = kv_get("profile") or {}
+    prof = db.get("profile") or {}
     series, rows = follower_series()
     cur = rows[-1][1] if rows else prof.get("followers")
     base24 = next(((t, c) for t, c in rows if t >= now - 86400), None)
@@ -1060,16 +952,16 @@ def api_state(_qs):
     before = [c for t, c in rows if t < midnight]
     today0 = before[-1] if before else next((c for t, c in rows[:-1] if t >= midnight), None)
     data, recent = analyze(), set(recent_items())
-    profile = kv_get("opencli:last_profile") if not DEMO else None
-    archive = (kv_get(f"opencli:{profile}:douyin") or {}).get("items", []) if profile else []
+    profile = db.get("opencli:last_profile") if not DEMO else None
+    archive = (db.get(f"opencli:{profile}:douyin") or {}).get("items", []) if profile else []
     metrics = {r["aweme_id"]: r for r in archive if r.get("aweme_id")}
     works = []
-    for w in q("SELECT * FROM works ORDER BY ord ASC, created DESC"):
+    for w in db.query("SELECT * FROM works ORDER BY ord ASC, created DESC"):
         items = data.get(w["item_id"], []) if w["polled"] else []
         open_q = [i for i in items if i["is_q"] and not i["my_reply"] and not i["batchy"]]
         totals = [[r["ts"], r["total"]] for r in
-                  q("SELECT ts, total FROM comment_totals WHERE item_id=? ORDER BY ts DESC LIMIT 60", (w["item_id"],))][::-1]
-        b = q1("SELECT ts, total FROM comment_totals WHERE item_id=? AND ts>=? ORDER BY ts ASC LIMIT 1",
+                  db.query("SELECT ts, total FROM comment_totals WHERE item_id=? ORDER BY ts DESC LIMIT 60", (w["item_id"],))][::-1]
+        b = db.one("SELECT ts, total FROM comment_totals WHERE item_id=? AND ts>=? ORDER BY ts ASC LIMIT 1",
                (w["item_id"], now - 86400))
         grow = ({"d": w["total"] - b["total"], "span": now - b["ts"]}
                 if b and totals and b["ts"] < totals[-1][0] and w["total"] is not None else None)
@@ -1083,18 +975,18 @@ def api_state(_qs):
                       "today": sum(1 for i in items if i["ctime"] >= midnight and not i["is_me"]),
                       "grow": grow, "totals": totals, "auto": w["item_id"] in recent,
                       "status": ITEM_STATUS.get(w["item_id"])})
-    fol = [dict(r) for r in q("""SELECT f.cid, f.item_id, f.note, f.ts, c.text, c.nick, w.label FROM followups f
+    fol = [dict(r) for r in db.query("""SELECT f.cid, f.item_id, f.note, f.ts, c.text, c.nick, w.label FROM followups f
                                  LEFT JOIN comments c ON c.cid=f.cid LEFT JOIN works w ON w.item_id=f.item_id
                                  WHERE f.done=0 ORDER BY f.ts DESC""")]
-    sent = [dict(r) for r in q("""SELECT s.id, s.ts, s.item_id, s.cid, s.text, s.status, s.detail, c.text AS parent,
+    sent = [dict(r) for r in db.query("""SELECT s.id, s.ts, s.item_id, s.cid, s.text, s.status, s.detail, c.text AS parent,
                                   c.nick, w.label FROM sent s LEFT JOIN comments c ON c.cid=s.cid
                                   LEFT JOIN works w ON w.item_id=s.item_id ORDER BY s.id DESC LIMIT 10""")]
     done_times = [p.get("done") or 0 for p in POLL.values()]
-    topics_ts = q1("SELECT ts FROM kv WHERE k='topics'")
-    rev = q1("SELECT COUNT(*) AS n, COALESCE(MAX(first_seen), 0) AS m, COALESCE(SUM(digg), 0) AS d FROM comments")
-    rev2 = q1("SELECT COUNT(*) AS n FROM my_replies")
+    topics_ts = db.one("SELECT ts FROM kv WHERE k='topics'")
+    rev = db.one("SELECT COUNT(*) AS n, COALESCE(MAX(first_seen), 0) AS m, COALESCE(SUM(digg), 0) AS d FROM comments")
+    rev2 = db.one("SELECT COUNT(*) AS n FROM my_replies")
     return {
-        "now": now, "demo": DEMO, "me": prof, "auth": kv_get("auth") or {}, "auth_needed": STATE["auth_needed"],
+        "now": now, "demo": DEMO, "me": prof, "auth": db.get("auth") or {}, "auth_needed": STATE["auth_needed"],
         "auth_error": STATE["auth_error"],
         "followers": {"current": cur,
                       "delta24": (cur - base24[1]) if (cur is not None and base24) else None,
@@ -1106,8 +998,8 @@ def api_state(_qs):
                  "tasks": {n: {"name": "作品下可见的作者回复" if n == "myreplies" and missing_monitor_command(("history", "comment")) else TASK_NAMES[n], "last": POLL[n].get("done") or 0, "ok": POLL[n]["ok"],
                                "err": POLL[n]["err"], "every": INTERVALS[n]} for n in TASK_ORDER}},
         "recent_n": RECENT_WORKS,
-        "snippets": [dict(r) for r in q("SELECT id, text, uses FROM snippets ORDER BY uses DESC, id ASC LIMIT 60")],
-        "ideas_n": q1("SELECT COUNT(*) AS n FROM ideas")["n"],
+        "snippets": [dict(r) for r in db.query("SELECT id, text, uses FROM snippets ORDER BY uses DESC, id ASC LIMIT 60")],
+        "ideas_n": db.one("SELECT COUNT(*) AS n FROM ideas")["n"],
         # 评论多了、点赞变了、回复了、改了关键词，这个值就变，网页据此决定要不要重算「观众关心点」
         "insight_rev": f"{rev['n']}-{rev['m']}-{rev['d']}-{rev2['n']}-{topics_ts['ts'] if topics_ts else 0}",
         "sys": sys_info(),
@@ -1118,7 +1010,7 @@ def api_comments(qs):
     iid = qs.get("item", "")
     if not iid.isdigit():
         return 400, {"message": "参数不对"}
-    w = q1("SELECT * FROM works WHERE item_id=?", (iid,))
+    w = db.one("SELECT * FROM works WHERE item_id=?", (iid,))
     items = analyze().get(iid, [])
     return {"item": iid, "label": w["label"] if w else None, "total": w["total"] if w else None,
             "polled": w["polled"] if w else None, "comments": [public(c) for c in items],
@@ -1137,7 +1029,7 @@ def api_insights(qs):
         return 400, {"message": "参数不对"}
     now = int(time.time())
     since = now - int(days) * 86400 if days != "0" else 0
-    labels = {w["item_id"]: w["label"] for w in q("SELECT item_id, label FROM works")}
+    labels = {w["item_id"]: w["label"] for w in db.query("SELECT item_id, label FROM works")}
     pool, skipped, used_works = [], {"batchy": 0, "emoji": 0}, set()
     for item_id, items in analyze().items():
         if iid and item_id != iid:
@@ -1175,7 +1067,7 @@ def api_insights(qs):
     out = {"days": int(days), "since": since, "item": iid or None, "total": len(pool),
            "people": len({c["_who"] for c in pool}), "works_n": len(used_works), "skipped": skipped,
            "untagged": len(rest), "untagged_likes": sum(c["digg"] for c in rest), "topics": topics,
-           "custom": bool(kv_get("topics"))}
+           "custom": bool(db.get("topics"))}
     if topic == OTHER_TOPIC:  # 没归进任何主题的，按点赞排，方便发现该加什么关键词
         out["other_comments"] = [dict(public(c), item_id=c["_item"], label=labels.get(c["_item"])) for c in rest[:300]]
     return out
@@ -1185,13 +1077,13 @@ WORD_SPLIT = re.compile(r"[\s,，、;；|]+")
 
 
 def api_topics_get(_qs):
-    return {"topics": get_topics(), "custom": bool(kv_get("topics")), "defaults": DEFAULT_TOPICS}
+    return {"topics": get_topics(), "custom": bool(db.get("topics")), "defaults": DEFAULT_TOPICS}
 
 
 def api_topics_set(b):
     """改主题和关键词。reset=true 就恢复默认。"""
     if b.get("reset"):
-        x("DELETE FROM kv WHERE k='topics'")
+        db.execute("DELETE FROM kv WHERE k='topics'")
         return {"ok": True, "topics": DEFAULT_TOPICS}
     raw = b.get("topics")
     if not isinstance(raw, list) or not (1 <= len(raw) <= 12):
@@ -1221,7 +1113,7 @@ def api_topics_set(b):
             return 400, {"message": f"「{name}」关键词太多了（最多 80 个）"}
         names.add(name)
         out.append({"name": name, "words": ws})
-    kv_set("topics", out)
+    db.set("topics", out)
     return {"ok": True, "topics": out}
 
 
@@ -1239,9 +1131,9 @@ def verify_reply(sid, iid, cid, text):
         d = monitor_cli(["comment", "reply-list", "--video-id", iid, "--comment-id", cid, "--page-size", "20"])
         if missing_monitor_command(("comment", "reply-list")):
             refresh_comments(iid)
-            if q1("""SELECT 1 FROM my_replies r JOIN sent s ON s.id=?
+            if db.one("""SELECT 1 FROM my_replies r JOIN sent s ON s.id=?
                      WHERE r.parent_cid=? AND r.text=? AND r.source='list' AND r.ts>=s.ts-5""", (sid, cid, text)):
-                x("UPDATE sent SET status='verified' WHERE id=?", (sid,))
+                db.execute("UPDATE sent SET status='verified' WHERE id=?", (sid,))
                 return
             continue
         if not biz_ok(d):
@@ -1250,7 +1142,7 @@ def verify_reply(sid, iid, cid, text):
         reps = b.get("comments") or b.get("reply_comments") or []
         if any(norm(r.get("text")) == norm(text) and (not me or (r.get("user") or {}).get("nickname") == me)
                for r in reps):
-            x("UPDATE sent SET status='verified' WHERE id=?", (sid,))
+            db.execute("UPDATE sent SET status='verified' WHERE id=?", (sid,))
             return
 
 
@@ -1269,17 +1161,17 @@ def api_reply(b):
         return 400, {"message": "回复太长了（300 字以内）"}
     now = int(time.time())
     with SEND_LOCK:
-        if q1("""SELECT id FROM sent WHERE cid=? AND text=? AND ts>? AND status IN ('submitted','verified','unknown')""",
+        if db.one("""SELECT id FROM sent WHERE cid=? AND text=? AND ts>? AND status IN ('submitted','verified','unknown')""",
               (cid, text, now - 86400)):
             return 409, {"message": "这条回复刚发过，没有重复发送"}
         d = monitor_cli(["comment", "reply", "--video-id", iid, "--comment-id", cid, f"--text={text}", "--yes"], user=True)
         sid = None
         code = str((d.get("error") or {}).get("code") or "")
         if missing_monitor_command(("comment", "reply")):
-            row = q1("SELECT nick,text,ctime FROM comments WHERE item_id=? AND cid=?", (iid, cid))
+            row = db.one("SELECT nick,text,ctime FROM comments WHERE item_id=? AND cid=?", (iid, cid))
             if not row:
                 return 400, {"message": "未找到这条作品的评论，请刷新后重选。"}
-            sid = x("INSERT INTO sent(ts,item_id,cid,text,status,detail) VALUES(?,?,?,?,'unknown',?)",
+            sid = db.execute("INSERT INTO sent(ts,item_id,cid,text,status,detail) VALUES(?,?,?,?,'unknown',?)",
                     (now, iid, cid, text, "等待创作者中心回执"))
             try:
                 receipt = browser_read(["tzfilm-douyin", "reply", "--", iid, row["nick"], row["text"],
@@ -1299,13 +1191,13 @@ def api_reply(b):
             status, msg = "failed", "没发出去：" + err_text(d)
         detail = "" if status == "submitted" else msg
         if sid is not None:
-            x("UPDATE sent SET status=?,detail=? WHERE id=?", (status, detail, sid))
+            db.execute("UPDATE sent SET status=?,detail=? WHERE id=?", (status, detail, sid))
         else:
-            sid = x("INSERT INTO sent(ts,item_id,cid,text,status,detail) VALUES(?,?,?,?,?,?)",
+            sid = db.execute("INSERT INTO sent(ts,item_id,cid,text,status,detail) VALUES(?,?,?,?,?,?)",
                     (now, iid, cid, text, status, detail))
     log("回复", status, iid, cid)
     if status == "submitted":
-        x("INSERT OR IGNORE INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)",
+        db.execute("INSERT OR IGNORE INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)",
           (cid, text, now, iid, "sent"))
     if status in ("submitted", "unknown"):
         threading.Thread(target=verify_reply, args=(sid, iid, cid, text), daemon=True).start()
@@ -1398,9 +1290,9 @@ def api_search(qs):
     b = body(d) or {}
     items = norm_search(kind, b)
     if cursor == "0":  # 只记第一页，翻页不重复记
-        x("INSERT INTO searches(q, kind, sort, period, n, ts) VALUES(?,?,?,?,?,?)",
+        db.execute("INSERT INTO searches(q, kind, sort, period, n, ts) VALUES(?,?,?,?,?,?)",
           (kw, kind, sort, pt, len(items), int(time.time())))
-        x("DELETE FROM searches WHERE id <= (SELECT MAX(id) FROM searches) - 300")
+        db.execute("DELETE FROM searches WHERE id <= (SELECT MAX(id) FROM searches) - 300")
     return {"items": items, "cursor": b.get("cursor") or 0, "has_more": bool(b.get("has_more")),
             "search_id": b.get("search_id") or sid}
 
@@ -1410,7 +1302,7 @@ def api_videotext(qs):
     if not iid.isdigit():
         return 400, {"message": "参数不对"}
     if qs.get("fresh") != "1":  # 拿过的文字稿存在本机，再看不用重新调接口
-        c = q1("SELECT text, chars, ts FROM transcripts WHERE vid=?", (iid,))
+        c = db.one("SELECT text, chars, ts FROM transcripts WHERE vid=?", (iid,))
         if c:
             return {"text": c["text"], "chars": c["chars"], "cached": c["ts"]}
     if DEMO:
@@ -1425,7 +1317,7 @@ def api_videotext(qs):
     t = re.sub(r"\n\s*\n+", "\n", t).strip()
     chars = len(re.sub(r"\s", "", t))
     if t:
-        x("INSERT OR REPLACE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)", (iid, t, chars, int(time.time())))
+        db.execute("INSERT OR REPLACE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)", (iid, t, chars, int(time.time())))
     return {"text": t, "chars": chars, "cached": None}
 
 
@@ -1448,7 +1340,7 @@ def api_videocomments(qs):
 def api_avatar(_qs):
     if not DEMO and missing_monitor_command(("avatar", "biz")):
         return {"unavailable": "当前安装的官方抖音 CLI 未开放分身状态和音色。可在抖音创作者中心打开「AI 分身」。"}
-    return kv_get("avatar") or {}
+    return db.get("avatar") or {}
 
 
 def api_voice_preview(_b):
@@ -1502,7 +1394,7 @@ def api_label(b):
     iid = str(b.get("item") or "")
     if not iid.isdigit():
         return 400, {"message": "参数不对"}
-    x("UPDATE works SET label=? WHERE item_id=?", ((b.get("label") or "").strip()[:40] or None, iid))
+    db.execute("UPDATE works SET label=? WHERE item_id=?", ((b.get("label") or "").strip()[:40] or None, iid))
     return {"ok": True}
 
 
@@ -1511,11 +1403,11 @@ def api_followup(b):
     if not cid.isdigit():
         return 400, {"message": "参数不对"}
     if b.get("remove"):
-        x("DELETE FROM followups WHERE cid=?", (cid,))
+        db.execute("DELETE FROM followups WHERE cid=?", (cid,))
     elif b.get("done"):
-        x("UPDATE followups SET done=1 WHERE cid=?", (cid,))
+        db.execute("UPDATE followups SET done=1 WHERE cid=?", (cid,))
     else:
-        x("INSERT OR REPLACE INTO followups(cid,item_id,note,ts,done) VALUES(?,?,?,?,0)",
+        db.execute("INSERT OR REPLACE INTO followups(cid,item_id,note,ts,done) VALUES(?,?,?,?,0)",
           (cid, str(b.get("item") or ""), (b.get("note") or "")[:200], int(time.time())))
     return {"ok": True}
 
@@ -1524,7 +1416,7 @@ def api_seen(b):
     iid = str(b.get("item") or "")
     if not iid.isdigit():
         return 400, {"message": "参数不对"}
-    x("UPDATE works SET seen=? WHERE item_id=?", (int(time.time()), iid))
+    db.execute("UPDATE works SET seen=? WHERE item_id=?", (int(time.time()), iid))
     return {"ok": True}
 
 
@@ -1536,20 +1428,20 @@ def api_snippet(b):
         except (TypeError, ValueError):
             return 400, {"message": "参数不对"}
         if b.get("remove"):
-            x("DELETE FROM snippets WHERE id=?", (sid,))
+            db.execute("DELETE FROM snippets WHERE id=?", (sid,))
         else:
-            x("UPDATE snippets SET uses=uses+1, last_used=? WHERE id=?", (int(time.time()), sid))
+            db.execute("UPDATE snippets SET uses=uses+1, last_used=? WHERE id=?", (int(time.time()), sid))
         return {"ok": True}
     text = str(b.get("text") or "").strip()
     if not text:
         return 400, {"message": "内容是空的"}
     if len(text) > 300:
         return 400, {"message": "太长了（300 字以内）"}
-    if q1("SELECT id FROM snippets WHERE text=?", (text,)):
+    if db.one("SELECT id FROM snippets WHERE text=?", (text,)):
         return 409, {"message": "这条已经在常用回复里了"}
-    if q1("SELECT COUNT(*) AS n FROM snippets")["n"] >= 60:
+    if db.one("SELECT COUNT(*) AS n FROM snippets")["n"] >= 60:
         return 400, {"message": "常用回复最多存 60 条，先删几条"}
-    sid = x("INSERT INTO snippets(text, ts) VALUES(?, ?)", (text, int(time.time())))
+    sid = db.execute("INSERT INTO snippets(text, ts) VALUES(?, ?)", (text, int(time.time())))
     return {"ok": True, "id": sid}
 
 
@@ -1567,10 +1459,10 @@ def to_int(v):
 
 def api_ideas(_qs):
     """选题库 + 最近搜过的词。"""
-    ideas = [dict(r) for r in q("""SELECT i.vid, i.kind, i.title, i.author, i.likes, i.duration, i.ctime, i.link, i.cover,
+    ideas = [dict(r) for r in db.query("""SELECT i.vid, i.kind, i.title, i.author, i.likes, i.duration, i.ctime, i.link, i.cover,
                                      i.note, i.keyword, i.ts, t.chars AS text_chars, t.ts AS text_ts
                                    FROM ideas i LEFT JOIN transcripts t ON t.vid=i.vid ORDER BY i.ts DESC, i.id DESC""")]
-    hist = [dict(r) for r in q("""SELECT q, kind, sort, period, MAX(ts) AS ts FROM searches
+    hist = [dict(r) for r in db.query("""SELECT q, kind, sort, period, MAX(ts) AS ts FROM searches
                                   GROUP BY q, kind ORDER BY ts DESC LIMIT 12""")]
     analyses = vc_all()
     by_vid = {a["vid"]: a for a in analyses}
@@ -1587,9 +1479,9 @@ def api_idea(b):
         vid = str(add.get("id") or "")
         if not vid.isdigit():
             return 400, {"message": "这条没法收藏"}
-        if q1("SELECT COUNT(*) AS n FROM ideas")["n"] >= 500:
+        if db.one("SELECT COUNT(*) AS n FROM ideas")["n"] >= 500:
             return 400, {"message": "选题库最多存 500 条，先清一清"}
-        x("""INSERT OR IGNORE INTO ideas(vid, kind, title, author, likes, duration, ctime, link, cover, note, keyword, ts)
+        db.execute("""INSERT OR IGNORE INTO ideas(vid, kind, title, author, likes, duration, ctime, link, cover, note, keyword, ts)
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
           (vid, "note" if add.get("kind") == "note" else "video", str(add.get("title") or "")[:300],
            str(add.get("author") or "")[:60], to_int(add.get("likes")), to_int(add.get("duration")),
@@ -1599,9 +1491,9 @@ def api_idea(b):
     if not vid.isdigit():
         return 400, {"message": "参数不对"}
     if b.get("remove"):
-        x("DELETE FROM ideas WHERE vid=?", (vid,))
+        db.execute("DELETE FROM ideas WHERE vid=?", (vid,))
     elif "note" in b:
-        x("UPDATE ideas SET note=? WHERE vid=?", (str(b.get("note") or "").strip()[:300], vid))
+        db.execute("UPDATE ideas SET note=? WHERE vid=?", (str(b.get("note") or "").strip()[:300], vid))
     else:
         return 400, {"message": "参数不对"}
     return {"ok": True}
@@ -1617,7 +1509,7 @@ def fmt_wan(n):
 
 def api_ideas_export(_qs):
     """把选题库导出成 Markdown（带上本机已经缓存的文字稿，不会为了导出再去调接口）。"""
-    rows = q("""SELECT i.*, t.text AS ttext, t.chars AS tchars FROM ideas i LEFT JOIN transcripts t ON t.vid=i.vid
+    rows = db.query("""SELECT i.*, t.text AS ttext, t.chars AS tchars FROM ideas i LEFT JOIN transcripts t ON t.vid=i.vid
                 ORDER BY i.ts DESC, i.id DESC""")
     day = lambda ts: time.strftime("%Y-%m-%d", time.localtime(ts)) if ts else "—"  # noqa: E731
     out = [f"# 选题库（{time.strftime('%Y-%m-%d %H:%M')} 导出）", "", f"共 {len(rows)} 条，来自抖音工作台。", ""]
@@ -1647,7 +1539,7 @@ def api_ideas_export(_qs):
 
 def api_searches(b):
     if b.get("clear"):
-        x("DELETE FROM searches")
+        db.execute("DELETE FROM searches")
         return {"ok": True}
     return 400, {"message": "参数不对"}
 
@@ -1762,15 +1654,15 @@ def parse_video_ref(text):
 
 
 def vc_latest(vid):
-    return q1("SELECT * FROM vc_snapshots WHERE vid=? ORDER BY ts DESC, id DESC LIMIT 1", (vid,))
+    return db.one("SELECT * FROM vc_snapshots WHERE vid=? ORDER BY ts DESC, id DESC LIMIT 1", (vid,))
 
 
 def vc_meta(vid, given=None):
     """这条视频的标题 / 作者 / 链接：优先用网页带过来的，其次选题库里的，再次上一次快照里的。"""
     g = given or {}
-    idea = q1("SELECT title, author, link, likes FROM ideas WHERE vid=?", (vid,))
+    idea = db.one("SELECT title, author, link, likes FROM ideas WHERE vid=?", (vid,))
     old = vc_latest(vid)
-    work = q1("SELECT label,source_title FROM works WHERE item_id=?", (vid,))
+    work = db.one("SELECT label,source_title FROM works WHERE item_id=?", (vid,))
     if work:
         g = dict(g)
         g["title"] = g.get("title") or work["label"] or work["source_title"]
@@ -1811,14 +1703,14 @@ def vc_fetch(vid, meta):
             cursor = nxt
         got = got[:VC_CAP]
         now = int(time.time())
-        x("""INSERT INTO vc_snapshots(vid, ts, total, fetched, title, author, link, likes, note, data)
+        db.execute("""INSERT INTO vc_snapshots(vid, ts, total, fetched, title, author, link, likes, note, data)
              VALUES(?,?,?,?,?,?,?,?,?,?)""",
           (vid, now, total if isinstance(total, int) else None, len(got), meta["title"], meta["author"], meta["link"],
            meta["likes"], note, json.dumps(got, ensure_ascii=False, separators=(",", ":"))))
-        old = [r["id"] for r in q("SELECT id FROM vc_snapshots WHERE vid=? ORDER BY ts DESC, id DESC", (vid,))][VC_KEEP:]
+        old = [r["id"] for r in db.query("SELECT id FROM vc_snapshots WHERE vid=? ORDER BY ts DESC, id DESC", (vid,))][VC_KEEP:]
         for sid in old:  # 只留最近几次，连带把它们的 AI 总结也清掉
-            x("DELETE FROM vc_ai WHERE snapshot_id=?", (sid,))
-            x("DELETE FROM vc_snapshots WHERE id=?", (sid,))
+            db.execute("DELETE FROM vc_ai WHERE snapshot_id=?", (sid,))
+            db.execute("DELETE FROM vc_snapshots WHERE id=?", (sid,))
         job.update(state="done", fetched=len(got), done=time.time())
     except Exception as e:  # noqa: BLE001
         job.update(state="error", err=str(e)[:200] or type(e).__name__, done=time.time())
@@ -1840,7 +1732,7 @@ def api_analysis_start(b):
     meta = vc_meta(vid, {k: b.get(k) for k in ("title", "author", "link", "likes")})
     if snap and not b.get("fresh"):
         if meta["title"] and not snap["title"]:  # 之前是粘链接分析的，没有标题，这次知道了就补上
-            x("UPDATE vc_snapshots SET title=?, author=? WHERE vid=?", (meta["title"], meta["author"], vid))
+            db.execute("UPDATE vc_snapshots SET title=?, author=? WHERE vid=?", (meta["title"], meta["author"], vid))
         return {"vid": vid, "cached": True}
     with VC_LOCK:
         job = VC_JOBS.get(vid)
@@ -2060,7 +1952,7 @@ def vc_snap_public(snap):
     return {"id": snap["id"], "ts": snap["ts"], "total": snap["total"], "fetched": snap["fetched"],
             "title": snap["title"], "author": snap["author"], "link": snap["link"], "likes": snap["likes"],
             "note": snap["note"], "cap": VC_CAP,
-            "history": [r["ts"] for r in q("SELECT ts FROM vc_snapshots WHERE vid=? ORDER BY ts DESC", (snap["vid"],))]}
+            "history": [r["ts"] for r in db.query("SELECT ts FROM vc_snapshots WHERE vid=? ORDER BY ts DESC", (snap["vid"],))]}
 
 
 def vc_job_public(vid):
@@ -2089,7 +1981,7 @@ def api_analysis(qs):
 
 
 def vc_all():
-    rows = q("""SELECT s.* FROM vc_snapshots s JOIN (SELECT vid, MAX(id) AS id FROM vc_snapshots GROUP BY vid) m
+    rows = db.query("""SELECT s.* FROM vc_snapshots s JOIN (SELECT vid, MAX(id) AS id FROM vc_snapshots GROUP BY vid) m
                 ON m.id = s.id ORDER BY s.ts DESC""")
     return [dict(vid=r["vid"], title=r["title"], author=r["author"], link=r["link"], likes=r["likes"], **vc_brief(r))
             for r in rows]
@@ -2100,7 +1992,7 @@ def api_analysis_title(b):
     vid = str(b.get("id") or "")
     if not VID_RE.fullmatch(vid):
         return 400, {"message": "参数不对"}
-    x("UPDATE vc_snapshots SET title=? WHERE vid=?", (" ".join(str(b.get("title") or "").split())[:300], vid))
+    db.execute("UPDATE vc_snapshots SET title=? WHERE vid=?", (" ".join(str(b.get("title") or "").split())[:300], vid))
     return {"ok": True}
 
 
@@ -2111,8 +2003,8 @@ def api_analysis_delete(b):
     j = VC_JOBS.get(vid)
     if j and j["state"] in ("queued", "running"):
         return 409, {"message": "这条正在分析，等它跑完再删"}
-    x("DELETE FROM vc_ai WHERE vid=?", (vid,))
-    x("DELETE FROM vc_snapshots WHERE vid=?", (vid,))
+    db.execute("DELETE FROM vc_ai WHERE vid=?", (vid,))
+    db.execute("DELETE FROM vc_snapshots WHERE vid=?", (vid,))
     VC_JOBS.pop(vid, None)
     return {"ok": True}
 
@@ -2280,7 +2172,7 @@ def api_setup(_qs):
     if DEMO:
         return demo_setup()
     if board_profile():
-        auth = kv_get("auth") or {}
+        auth = db.get("auth") or {}
         return {"provider": "opencli", "done": True, "steps": {"cli": True,
                 "login": auth.get("provider") == "opencli" and auth.get("logged_in") is True,
                 "key": bool(ai_key()[0]), "positioning": bool(settings_get()["positioning"].strip())}}
@@ -2293,7 +2185,7 @@ def api_setup(_qs):
         if not was:           # 刚装好：马上把登录状态这些拉一遍
             FORCE.update(TASK_ORDER)
             WAKE.set()
-    auth = kv_get("auth") or {}
+    auth = db.get("auth") or {}
     steps = {"cli": found, "login": found and bool(auth.get("logged_in")) and not STATE["auth_needed"],
              "key": bool(ai_key()[0]), "positioning": bool(settings_get()["positioning"].strip())}
     return {"steps": steps, "done": steps["cli"] and steps["login"], "cli_version": SYS["cli_version"] if found else "",
@@ -2325,7 +2217,7 @@ def api_settings_ai(b):
             return 400, {"message": "模型名只能是英文、数字、点、横线"}
         st = settings_get()
         st["model_fast"] = m or AI_DEFAULT_MODEL
-        kv_set("settings", st)
+        db.set("settings", st)
     return {"ok": True, "ai": ai_public()}
 
 
@@ -2469,7 +2361,7 @@ def ai_normalize(obj, texts):
 
 
 def ai_latest(snapshot_id):
-    r = q1("SELECT * FROM vc_ai WHERE snapshot_id=? ORDER BY ts DESC, id DESC LIMIT 1", (snapshot_id,))
+    r = db.one("SELECT * FROM vc_ai WHERE snapshot_id=? ORDER BY ts DESC, id DESC LIMIT 1", (snapshot_id,))
     if not r:
         return None
     return {"ts": r["ts"], "model": r["model"], "prompt_tokens": r["prompt_tokens"],
@@ -2511,11 +2403,11 @@ def api_analysis_ai(b):
             note_error("AI 总结（DeepSeek）", "返回的不是合法 json")
             return 502, {"message": "AI 返回的不是能看懂的 json，这次没有存，也没有自动重试。可以再点一次" + used}
         now = int(time.time())
-        x("""INSERT INTO vc_ai(snapshot_id, vid, ts, model, prompt_tokens, completion_tokens, cache_tokens, cost, sent, data)
+        db.execute("""INSERT INTO vc_ai(snapshot_id, vid, ts, model, prompt_tokens, completion_tokens, cache_tokens, cost, sent, data)
              VALUES(?,?,?,?,?,?,?,?,?,?)""",
           (snap["id"], vid, now, res["model"], res["usage"]["prompt"], res["usage"]["completion"], res["usage"]["cache"],
            ai_cost(res["model"], res["usage"], now), len(texts), json.dumps(result, ensure_ascii=False)))
-        x("""DELETE FROM vc_ai WHERE snapshot_id=? AND id NOT IN
+        db.execute("""DELETE FROM vc_ai WHERE snapshot_id=? AND id NOT IN
              (SELECT id FROM vc_ai WHERE snapshot_id=? ORDER BY ts DESC, id DESC LIMIT 3)""", (snap["id"], snap["id"]))
         return {"ai": ai_latest(snap["id"]), "cached": False}
     finally:
@@ -2557,7 +2449,7 @@ AN_STARTED = [False]
 
 def settings_get():
     s = dict(SETTINGS_DEFAULT)
-    saved = kv_get("settings")
+    saved = db.get("settings")
     if isinstance(saved, dict):
         s.update({k: v for k, v in saved.items() if k in SETTINGS_DEFAULT})
     return s
@@ -2592,7 +2484,7 @@ def api_settings_save(b):
     for k in ("deep_thinking", "pulse_daily"):
         if k in b:
             s[k] = bool(b.get(k))
-    kv_set("settings", s)
+    db.set("settings", s)
     return {"ok": True, "settings": s, "ai": ai_public()}
 
 
@@ -2634,7 +2526,7 @@ class Task:
         cols = {"state": self.state, "step": self.step, "steps": self.steps, "label": self.label, "cli_calls": self.cli_calls,
                 "ai_calls": self.ai_calls, "prompt_tokens": self.pt, "completion_tokens": self.ct,
                 "cost": None if self.unpriced else round(self.cost, 5), **extra}
-        x(f"UPDATE an_tasks SET {', '.join(k + '=?' for k in cols)} WHERE id=?", list(cols.values()) + [self.id])
+        db.execute(f"UPDATE an_tasks SET {', '.join(k + '=?' for k in cols)} WHERE id=?", list(cols.values()) + [self.id])
 
     def at(self, step, label):
         if self.cancel:
@@ -2701,15 +2593,15 @@ def an_worker():
             if t.cancel:      # 最后一步跑到一半被取消：结果不要了
                 raise Cancelled()
             now = int(time.time())
-            rid = x("""INSERT INTO an_reports(kind, key, title, ts, params, data, cli_calls, ai_calls, prompt_tokens,
+            rid = db.execute("""INSERT INTO an_reports(kind, key, title, ts, params, data, cli_calls, ai_calls, prompt_tokens,
                        completion_tokens, cost, models) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (t.kind, key, title, now, json.dumps(t.params, ensure_ascii=False),
                      json.dumps({"blocks": blocks, "videos": videos}, ensure_ascii=False), t.cli_calls, t.ai_calls, t.pt, t.ct,
                      None if t.unpriced else round(t.cost, 5), "、".join(sorted(t.models))))
-            old = [r["id"] for r in q("SELECT id FROM an_reports WHERE kind=? AND key=? ORDER BY ts DESC, id DESC",
+            old = [r["id"] for r in db.query("SELECT id FROM an_reports WHERE kind=? AND key=? ORDER BY ts DESC, id DESC",
                                       (t.kind, key))][20:]
             for oid in old:      # 同一个主题留最近 20 份
-                x("DELETE FROM an_reports WHERE id=?", (oid,))
+                db.execute("DELETE FROM an_reports WHERE id=?", (oid,))
             t.state, t.step, t.label = "done", t.steps, "完成"
             t.save(report_id=rid, finished=now)
         except Cancelled:
@@ -2731,12 +2623,12 @@ def an_boot():
         AN_STARTED[0] = True
         threading.Thread(target=an_worker, daemon=True).start()
     live = list(AN_LIVE) or [-1]
-    x(f"""UPDATE an_tasks SET state='error', err='看板重启了，这次没跑完' WHERE state IN ('queued','running')
+    db.execute(f"""UPDATE an_tasks SET state='error', err='看板重启了，这次没跑完' WHERE state IN ('queued','running')
           AND id NOT IN ({','.join('?' * len(live))})""", live)
 
 
 def an_enqueue(kind, params):
-    tid = x("INSERT INTO an_tasks(kind, params, state, label, created) VALUES(?,?,?,?,?)",
+    tid = db.execute("INSERT INTO an_tasks(kind, params, state, label, created) VALUES(?,?,?,?,?)",
             (kind, json.dumps(params, ensure_ascii=False), "queued", "排队中", int(time.time())))
     t = Task(tid, kind, params)
     AN_LIVE[tid] = t
@@ -2769,7 +2661,7 @@ def an_params(kind, b):
         return {"vids": vids}, None
     if kind == "mine":
         if p.get("platform") == "xiaohongshu":
-            profile = kv_get("opencli:last_profile")
+            profile = db.get("opencli:last_profile")
             if not profile or not xhs_catalog(profile):
                 return None, "请先读取小红书笔记。"
             return {"platform": "xiaohongshu", "profile": profile, "local_only": p.get("local_only") is True}, None
@@ -2807,9 +2699,9 @@ def an_estimate(kind, p):
         else:            # 搜过了：缓存里有什么就少调什么
             known.sort(key=lambda v: -((vid_get(v) or {}).get("likes") or 0))
             known = known[:p["n"]]
-            cli += sum(1 for v in known[:10] if not vc_latest(v) and not q1(
+            cli += sum(1 for v in known[:10] if not vc_latest(v) and not db.one(
                 "SELECT 1 FROM cm_cache WHERE vid=? AND ts>?", (v, now - COMMENT_FRESH)))
-            fast = sum(1 for v in known if not q1("SELECT 1 FROM vid_ai WHERE vid=?", (v,)))
+            fast = sum(1 for v in known if not db.one("SELECT 1 FROM vid_ai WHERE vid=?", (v,)))
         deep = 1
         tin, tout = fast * 2400 + 9000, fast * 350 + 2500
         notes += [f"搜索「{'、'.join(p['keywords'])}」会用你的账号发起，会进你的抖音搜索记录",
@@ -2825,7 +2717,7 @@ def an_estimate(kind, p):
         for vid in p["vids"]:
             if not vc_latest(vid):
                 cli += VC_CAP // 50
-            if not q1("SELECT 1 FROM transcripts WHERE vid=?", (vid,)):
+            if not db.one("SELECT 1 FROM transcripts WHERE vid=?", (vid,)):
                 cli += 1
         deep = len(p["vids"]) + (1 if len(p["vids"]) > 1 else 0)
         tin, tout = len(p["vids"]) * 11000 + (3000 if len(p["vids"]) > 1 else 0), deep * 1800
@@ -2901,7 +2793,7 @@ def task_row(r):
 
 def api_an_tasks(_qs):
     live = [t.public() for t in AN_LIVE.values()]
-    recent = [task_row(r) for r in q("SELECT * FROM an_tasks WHERE state NOT IN ('queued','running') ORDER BY id DESC LIMIT 8")]
+    recent = [task_row(r) for r in db.query("SELECT * FROM an_tasks WHERE state NOT IN ('queued','running') ORDER BY id DESC LIMIT 8")]
     return {"live": live, "recent": recent}
 
 
@@ -2923,23 +2815,23 @@ def report_head(r):
 
 def api_an_reports(qs):
     kind = qs.get("kind", "")
-    rows = q("SELECT * FROM an_reports WHERE kind=? ORDER BY ts DESC, id DESC LIMIT 40", (kind,)) if kind in AN_KINDS else \
-        q("SELECT * FROM an_reports ORDER BY ts DESC, id DESC LIMIT 40")
+    rows = db.query("SELECT * FROM an_reports WHERE kind=? ORDER BY ts DESC, id DESC LIMIT 40", (kind,)) if kind in AN_KINDS else \
+        db.query("SELECT * FROM an_reports ORDER BY ts DESC, id DESC LIMIT 40")
     if kind == "mine":
-        scope = "小红书:" + str(kv_get("opencli:last_profile")) if qs.get("platform") == "xiaohongshu" else "账号"
-        rows = q("SELECT * FROM an_reports WHERE kind=? AND key=? ORDER BY ts DESC, id DESC LIMIT 40", (kind, scope))
+        scope = "小红书:" + str(db.get("opencli:last_profile")) if qs.get("platform") == "xiaohongshu" else "账号"
+        rows = db.query("SELECT * FROM an_reports WHERE kind=? AND key=? ORDER BY ts DESC, id DESC LIMIT 40", (kind, scope))
     return {"reports": [report_head(r) for r in rows]}
 
 
 def api_an_report(qs):
-    r = q1("SELECT * FROM an_reports WHERE id=?", (to_int(qs.get("id")),))
+    r = db.one("SELECT * FROM an_reports WHERE id=?", (to_int(qs.get("id")),))
     if not r:
         return 404, {"message": "这份报告不在了"}
     return {**report_head(r), **json.loads(r["data"])}
 
 
 def api_an_report_delete(b):
-    x("DELETE FROM an_reports WHERE id=?", (to_int(b.get("id")),))
+    db.execute("DELETE FROM an_reports WHERE id=?", (to_int(b.get("id")),))
     return {"ok": True}
 
 
@@ -2991,7 +2883,7 @@ def blocks_md(blocks, videos):
 
 
 def api_an_report_export(qs):
-    r = q1("SELECT * FROM an_reports WHERE id=?", (to_int(qs.get("id")),))
+    r = db.one("SELECT * FROM an_reports WHERE id=?", (to_int(qs.get("id")),))
     if not r:
         return 404, {"message": "这份报告不在了"}
     d = json.loads(r["data"])
@@ -3010,7 +2902,7 @@ def api_an_report_export(qs):
 
 # ---- 缓存：搜索结果 / 视频信息 / 单条提炼 / 一页评论
 def vid_put(v, text):
-    x("""INSERT INTO vid_cache(vid, title, author, likes, duration, ctime, link, cover, text, ts) VALUES(?,?,?,?,?,?,?,?,?,?)
+    db.execute("""INSERT INTO vid_cache(vid, title, author, likes, duration, ctime, link, cover, text, ts) VALUES(?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(vid) DO UPDATE SET title=excluded.title, author=excluded.author, likes=excluded.likes,
            duration=excluded.duration, ctime=excluded.ctime, link=excluded.link, cover=excluded.cover, ts=excluded.ts,
            text=CASE WHEN LENGTH(excluded.text) >= LENGTH(COALESCE(vid_cache.text, '')) THEN excluded.text ELSE vid_cache.text END""",
@@ -3020,7 +2912,7 @@ def vid_put(v, text):
 
 
 def vid_get(vid):
-    r = q1("SELECT * FROM vid_cache WHERE vid=?", (vid,))
+    r = db.one("SELECT * FROM vid_cache WHERE vid=?", (vid,))
     return dict(r) if r else None
 
 
@@ -3039,7 +2931,7 @@ def search_key(kw, days):
 
 
 def search_cache_get(kw, days, need):
-    r = q1("SELECT ts, data FROM search_cache WHERE key=?", (search_key(kw, days),))
+    r = db.one("SELECT ts, data FROM search_cache WHERE key=?", (search_key(kw, days),))
     if r and time.time() - r["ts"] < SEARCH_FRESH:
         vids = json.loads(r["data"])
         if len(vids) >= need or (vids and vids[-1] == "#end"):
@@ -3077,7 +2969,7 @@ def search_videos(task, kw, days, need):
             break
         if len(vids) >= need:
             break
-    x("INSERT OR REPLACE INTO search_cache(key, ts, data) VALUES(?,?,?)",
+    db.execute("INSERT OR REPLACE INTO search_cache(key, ts, data) VALUES(?,?,?)",
       (search_key(kw, days), int(time.time()), json.dumps(vids + (["#end"] if ended else []))))
     return vids[:need]
 
@@ -3087,7 +2979,7 @@ def comments_light(task, vid):
     snap = vc_latest(vid)
     if snap:
         return json.loads(snap["data"])[:50]
-    r = q1("SELECT ts, data FROM cm_cache WHERE vid=?", (vid,))
+    r = db.one("SELECT ts, data FROM cm_cache WHERE vid=?", (vid,))
     if r and time.time() - r["ts"] < COMMENT_FRESH:
         return json.loads(r["data"])
     d = task.cli(["comment", "list", "--video-id", vid, "--page-size", "50", "--page-token", "0"])
@@ -3096,7 +2988,7 @@ def comments_light(task, vid):
     cs = [{"cid": str(c.get("cid") or ""), "text": c.get("text") or "", "digg": int(c.get("digg_count") or 0),
            "ctime": int(c.get("create_time") or 0), "nick": (c.get("user") or {}).get("nickname") or "",
            "u": str((c.get("user") or {}).get("sec_uid") or ""), "replies": 0} for c in (body(d) or {}).get("comments") or []]
-    x("INSERT OR REPLACE INTO cm_cache(vid, ts, data) VALUES(?,?,?)", (vid, int(time.time()), json.dumps(cs, ensure_ascii=False)))
+    db.execute("INSERT OR REPLACE INTO cm_cache(vid, ts, data) VALUES(?,?,?)", (vid, int(time.time()), json.dumps(cs, ensure_ascii=False)))
     return cs
 
 
@@ -3135,7 +3027,7 @@ DIGEST_SYSTEM = AI_GUARD + """
 
 def video_digest(task, vid):
     """单条视频的 AI 提炼，按作品 ID 缓存。"""
-    r = q1("SELECT data FROM vid_ai WHERE vid=?", (vid,))
+    r = db.one("SELECT data FROM vid_ai WHERE vid=?", (vid,))
     if r:
         return json.loads(r["data"])
     v = vid_get(vid) or {}
@@ -3143,7 +3035,7 @@ def video_digest(task, vid):
     o = task.ai([{"role": "system", "content": DIGEST_SYSTEM}, {"role": "user", "content": user}], 500)
     dg = {"topic": cut(o.get("topic"), 30), "angle": cut(o.get("angle"), 120), "format": cut(o.get("format"), 12),
           "hook": cut(o.get("hook"), 120), "points": strs(o.get("points"), 3, 120), "audience": cut(o.get("audience"), 60)}
-    x("INSERT OR REPLACE INTO vid_ai(vid, ts, model, data) VALUES(?,?,?,?)",
+    db.execute("INSERT OR REPLACE INTO vid_ai(vid, ts, model, data) VALUES(?,?,?,?)",
       (vid, int(time.time()), settings_get()["model_fast"], json.dumps(dg, ensure_ascii=False)))
     return dg
 
@@ -3151,7 +3043,7 @@ def video_digest(task, vid):
 def digests_for(task, vids):
     """给一批视频做提炼：缓存里有的直接用，没有的 4 条一起并行调（一条失败不拖累别的）。"""
     out, errs = {}, []
-    todo = [v for v in vids if not q1("SELECT 1 FROM vid_ai WHERE vid=?", (v,))]
+    todo = [v for v in vids if not db.one("SELECT 1 FROM vid_ai WHERE vid=?", (v,))]
 
     def one(v):
         try:
@@ -3180,7 +3072,7 @@ def digests_for(task, vids):
 
 
 def prev_report(kind, key):
-    r = q1("SELECT * FROM an_reports WHERE kind=? AND key=? ORDER BY ts DESC, id DESC LIMIT 1", (kind, key))
+    r = db.one("SELECT * FROM an_reports WHERE kind=? AND key=? ORDER BY ts DESC, id DESC LIMIT 1", (kind, key))
     return (r, json.loads(r["data"])) if r else (None, None)
 
 
@@ -3450,7 +3342,7 @@ def bench_comments(task, vid, meta):
             if not b.get("has_more") or not cs or nxt == cursor:
                 break
             cursor = nxt
-        x("""INSERT INTO vc_snapshots(vid, ts, total, fetched, title, author, link, likes, note, data)
+        db.execute("""INSERT INTO vc_snapshots(vid, ts, total, fetched, title, author, link, likes, note, data)
              VALUES(?,?,?,?,?,?,?,?,?,?)""",
           (vid, int(time.time()), total if isinstance(total, int) else None, len(got[:VC_CAP]), meta["title"], meta["author"],
            meta["link"], meta["likes"], "", json.dumps(got[:VC_CAP], ensure_ascii=False, separators=(",", ":"))))
@@ -3460,14 +3352,14 @@ def bench_comments(task, vid, meta):
 
 def bench_text(task, vid):
     """对标视频的文字稿：先用存过的全文，没有就拿一次全文；拿不到再退回搜索结果自带的截断版。"""
-    r = q1("SELECT text FROM transcripts WHERE vid=?", (vid,))
+    r = db.one("SELECT text FROM transcripts WHERE vid=?", (vid,))
     if r and r["text"]:
         return r["text"], "完整文字稿"
     d = task.cli(["video", "text", "--video-id", vid])
     if biz_ok(d):
         t = re.sub(r"\n\s*\n+", "\n", URL_RE.sub("", find_key(d, "high_quality_text") or "")).strip()
         if t:
-            x("INSERT OR REPLACE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)",
+            db.execute("INSERT OR REPLACE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)",
               (vid, t, len(re.sub(r"\s", "", t)), int(time.time())))
             return t, "完整文字稿"
     v = vid_get(vid)
@@ -3615,7 +3507,7 @@ def run_mine(task):
         works, data, mine = xhs_audience(task.params["profile"])
     else:
         data = analyze()
-        works = q("SELECT * FROM works WHERE polled IS NOT NULL ORDER BY ord ASC, created DESC")
+        works = db.query("SELECT * FROM works WHERE polled IS NOT NULL ORDER BY ord ASC, created DESC")
     if not works or not any(data.get(w["item_id"]) for w in works):
         raise RuntimeError("本机还没有存下评论。先让看板开一会儿，等它把最近作品的评论拉下来")
     rows, qlist, per, groups = [], [], [], {"商单": [], "自己选题": []}
@@ -3653,7 +3545,7 @@ def run_mine(task):
                              f"质疑和吐槽占 {round(sum(s['doubt'] for s in ss) * 100 / n)}%"})
     if len(cmp_rows) == 2:
         blocks.append({"t": "items", "title": "商单和自己选题的评论反馈", "items": cmp_rows, "note": "这几个比例是数出来的；作品太少的时候只能看个大概。"})
-    daily = [] if xhs else follower_daily([(r["ts"], r["count"]) for r in q("SELECT ts, count FROM followers ORDER BY ts")])
+    daily = [] if xhs else follower_daily([(r["ts"], r["count"]) for r in db.query("SELECT ts, count FROM followers ORDER BY ts")])
     if len(daily) < 7:
         growth = f"粉丝数是从看板第一次运行开始记的，现在只攒了 {len(daily)} 天，还看不出涨粉和发片的关系。攒够一两周再看。"
     else:
@@ -3665,7 +3557,7 @@ def run_mine(task):
     if has_ai:
         task.at(2, "让 AI 归纳观众和常见问题")
         if not xhs:
-            mine = [r["text"] for r in q("SELECT text FROM my_replies ORDER BY ts DESC LIMIT 20")]
+            mine = [r["text"] for r in db.query("SELECT text FROM my_replies ORDER BY ts DESC LIMIT 20")]
         context = me_context().replace("抖音", "小红书") if xhs else me_context()
         user = (context + "\n\n各作品的评论：\n" + "\n".join(
             f"【{safe_text(s['name'], 70)}】有内容的评论 {s['n']} 条，提问 {s['q']} 条；主题：" + "、".join(f"{t} {n}" for t, n in s["topics"])
@@ -3730,7 +3622,7 @@ def api_brief(_qs):
     """首页「今日简报」：每类分析最近一份报告的要点 + 手上的待办。"""
     out = []
     for kind in AN_KINDS:
-        r = q1("SELECT * FROM an_reports WHERE kind=? AND key NOT LIKE '小红书:%' ORDER BY ts DESC, id DESC LIMIT 1", (kind,))
+        r = db.one("SELECT * FROM an_reports WHERE kind=? AND key NOT LIKE '小红书:%' ORDER BY ts DESC, id DESC LIMIT 1", (kind,))
         if not r:
             out.append({"kind": kind, "kind_name": AN_KINDS[kind], "report": None})
             continue
@@ -4019,13 +3911,13 @@ def demo_cm(seed, n, extra=(), author=""):
 def demo_snapshot(vid, title, author, likes, extra=(), salt=0, n=44):
     """存一份「评论区分析」的快照（只留最近几份，规矩和真的一样）。评论是编的，不调接口。salt 不一样，编出来的那批评论就不一样。"""
     got = demo_cm(int(vid[-6:]) + salt, n, extra, author)
-    x("""INSERT INTO vc_snapshots(vid, ts, total, fetched, title, author, link, likes, note, data)
+    db.execute("""INSERT INTO vc_snapshots(vid, ts, total, fetched, title, author, link, likes, note, data)
          VALUES(?,?,?,?,?,?,?,?,?,?)""",
       (vid, int(time.time()), int(len(got) * 2.3) + 7, len(got), cut(title, 300), str(author or "")[:60], "", to_int(likes), "",
        json.dumps(got, ensure_ascii=False, separators=(",", ":"))))
-    for r in q("SELECT id FROM vc_snapshots WHERE vid=? ORDER BY ts DESC, id DESC", (vid,))[VC_KEEP:]:
-        x("DELETE FROM vc_ai WHERE snapshot_id=?", (r["id"],))
-        x("DELETE FROM vc_snapshots WHERE id=?", (r["id"],))
+    for r in db.query("SELECT id FROM vc_snapshots WHERE vid=? ORDER BY ts DESC, id DESC", (vid,))[VC_KEEP:]:
+        db.execute("DELETE FROM vc_ai WHERE snapshot_id=?", (r["id"],))
+        db.execute("DELETE FROM vc_snapshots WHERE id=?", (r["id"],))
     return vc_latest(vid)
 
 
@@ -4035,20 +3927,20 @@ def demo_warm():
     now = int(time.time())
     vids = demo_videos(now)
     for v in vids:
-        x("""INSERT INTO vid_cache(vid, title, author, likes, duration, ctime, link, cover, text, ts) VALUES(?,?,?,?,?,?,'','',?,?)
+        db.execute("""INSERT INTO vid_cache(vid, title, author, likes, duration, ctime, link, cover, text, ts) VALUES(?,?,?,?,?,?,'','',?,?)
              ON CONFLICT(vid) DO UPDATE SET ts=excluded.ts""",
           (v["id"], v["title"], v["author"], v["likes"], v["duration"], v["ctime"], v["text"], now))
     radar = vids[:len(DEMO_RADAR)]
     for i, v in enumerate(radar):
-        x("INSERT OR REPLACE INTO vid_ai(vid, ts, model, data) VALUES(?,?,?,?)", (v["id"], now, DEMO_MODEL, json.dumps(v["digest"], ensure_ascii=False)))
-        x("INSERT OR REPLACE INTO cm_cache(vid, ts, data) VALUES(?,?,?)", (v["id"], now, json.dumps(demo_cm(i + 1, 9), ensure_ascii=False)))
-    put = lambda kw, days, ids: x("INSERT OR REPLACE INTO search_cache(key, ts, data) VALUES(?,?,?)",  # noqa: E731
+        db.execute("INSERT OR REPLACE INTO vid_ai(vid, ts, model, data) VALUES(?,?,?,?)", (v["id"], now, DEMO_MODEL, json.dumps(v["digest"], ensure_ascii=False)))
+        db.execute("INSERT OR REPLACE INTO cm_cache(vid, ts, data) VALUES(?,?,?)", (v["id"], now, json.dumps(demo_cm(i + 1, 9), ensure_ascii=False)))
+    put = lambda kw, days, ids: db.execute("INSERT OR REPLACE INTO search_cache(key, ts, data) VALUES(?,?,?)",  # noqa: E731
                                   (search_key(kw, days), now, json.dumps(ids + ["#end"])))
     put(DEMO_PARAMS["radar"]["keywords"][0], 7, [v["id"] for v in radar])
     for kw in DEMO_PARAMS["pulse"]["keywords"]:
         put(kw, 1, [v["id"] for v in radar[:2]] if kw == "AI" else [v["id"] for v in vids if v.get("kw") == kw])
     for i, v in enumerate(radar[:2]):
-        x("INSERT OR IGNORE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)",
+        db.execute("INSERT OR IGNORE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)",
           (v["id"], DEMO_SCRIPTS[i], len(re.sub(r"\s", "", DEMO_SCRIPTS[i])), now - 86400))
         if not vc_latest(v["id"]):
             demo_snapshot(v["id"], v["title"], v["author"], v["likes"], DEMO_VC_EXTRA[i])
@@ -4240,7 +4132,7 @@ def demo_report(kind, age):
     pt = sum(n * a for _r, n, a, _b in ai)
     ct = sum(n * b for _r, n, _a, b in ai)
     costs = [ai_cost(ai_model(r), {"prompt": n * a, "completion": n * b, "cache": 0}, ts) for r, n, a, b in ai]
-    return x("""INSERT INTO an_reports(kind, key, title, ts, params, data, cli_calls, ai_calls, prompt_tokens, completion_tokens, cost, models)
+    return db.execute("""INSERT INTO an_reports(kind, key, title, ts, params, data, cli_calls, ai_calls, prompt_tokens, completion_tokens, cost, models)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
              (kind, key, title, ts, json.dumps(t.params, ensure_ascii=False), json.dumps({"blocks": blocks, "videos": videos}, ensure_ascii=False),
               cli, sum(n for _r, n, _a, _b in ai), pt, ct, None if None in costs else round(sum(costs), 5), DEMO_MODEL))
@@ -4292,52 +4184,52 @@ def demo_works(now):
         if w in (0, 4):      # 自己发的置顶
             rows.append((demo_id(3, w * 1000 + 990), iid, "步骤我整理在这条下面了，照着做就行", 18, pub + 600, DEMO_NICK, "", 0, pub + 900, 1, "demo-me"))
             times.append(pub + 600)
-        xmany("INSERT INTO comments(cid,item_id,text,digg,ctime,nick,avatar,reply_n,first_seen,is_me,uid) VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)
-        xmany("INSERT OR IGNORE INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)", mine)
+        db.executemany("INSERT INTO comments(cid,item_id,text,digg,ctime,nick,avatar,reply_n,first_seen,is_me,uid) VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)
+        db.executemany("INSERT OR IGNORE INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)", mine)
         total = lambda t: int(len(times) * 1.4) + 5 - int(sum(1 for c in times if c > t) * 1.4)  # noqa: E731  评论数含楼中楼，所以比存下的一级评论多
         marks = list(range(now - 30 * 3600, now - 6 * 3600, 1800)) + list(range(now - 6 * 3600, now, 360 if w < HOT_WORKS else 1800)) + [now - 90]
-        xmany("INSERT OR REPLACE INTO comment_totals(item_id, ts, total) VALUES(?,?,?)", [(iid, t, total(t)) for t in marks if t > pub])
-        x("INSERT INTO works(item_id, created, label, first_comment, total, polled, seen, ord) VALUES(?,?,?,?,?,?,?,?)",
+        db.executemany("INSERT OR REPLACE INTO comment_totals(item_id, ts, total) VALUES(?,?,?)", [(iid, t, total(t)) for t in marks if t > pub])
+        db.execute("INSERT INTO works(item_id, created, label, first_comment, total, polled, seen, ord) VALUES(?,?,?,?,?,?,?,?)",
           (iid, pub, label, min(times), total(now), now - 90, now - int((2.5, 6, 12, 20, 30)[w] * 3600), w))
 
 
 def demo_seed():
     """往（临时的）数据库里写一整套虚构数据，让每个页面都有内容可看。只在演示模式启动时跑一次。"""
     now = int(time.time())
-    kv_set("profile", {"nickname": DEMO_NICK, "avatar": "", "signature": "每周三条，讲普通人也用得上的 AI 小工具。（演示数据）",
+    db.set("profile", {"nickname": DEMO_NICK, "avatar": "", "signature": "每周三条，讲普通人也用得上的 AI 小工具。（演示数据）",
                        "followers": 128640, "following": 86, "likes": 2356000, "works": 214, "ts": now})
-    kv_set("auth", {"logged_in": True, "credential_status": "valid", "expires_at": (now + 2 * 3600) * 1000, "token_expired": False,
+    db.set("auth", {"logged_in": True, "credential_status": "valid", "expires_at": (now + 2 * 3600) * 1000, "token_expired": False,
                     "reauthorization_required": False})
-    kv_set("avatar", {"ts": now - 300, "biz": ["comment", "format"], "external": ["format"], "voice": {"status": 2, "has": True},
+    db.set("avatar", {"ts": now - 300, "biz": ["comment", "format"], "external": ["format"], "voice": {"status": 2, "has": True},
                       "profile": "你是「" + DEMO_NICK + "」的分身。说话短、口语、不端着；被问到价格和规则，拿不准就说「我回头确认一下」，不乱承诺。（演示数据）"})
-    kv_set("settings", dict(SETTINGS_DEFAULT, positioning="做 AI 工具实操的知识博主，讲给想用 AI 省时间的上班族听。只讲自己用过的，不讲大道理。",
+    db.set("settings", dict(SETTINGS_DEFAULT, positioning="做 AI 工具实操的知识博主，讲给想用 AI 省时间的上班族听。只讲自己用过的，不讲大道理。",
                             brands=["品牌A", "品牌B"]))
-    xmany("INSERT OR REPLACE INTO followers(ts, count) VALUES(?, ?)", demo_followers(now, 128640))
+    db.executemany("INSERT OR REPLACE INTO followers(ts, count) VALUES(?, ?)", demo_followers(now, 128640))
     DEMO_ST.update(anchor=now, float=None, n=0)
     demo_works(now)
-    xmany("INSERT OR IGNORE INTO snippets(text, uses, ts) VALUES(?,?,?)",
+    db.executemany("INSERT OR IGNORE INTO snippets(text, uses, ts) VALUES(?,?,?)",
           [("看置顶，步骤都写在里面了", 14, now), ("下期就讲这个 [耶]", 9, now), ("基础功能免费，日常够用", 6, now), ("谢谢支持 [爱心]", 3, now)])
     data = analyze()
     open_q = [c for items in data.values() for c in items if c["is_q"] and not c["my_reply"] and not c["batchy"]]
     for c, note in zip(sorted(open_q, key=lambda c: -c["digg"])[:2], ("下期视频里统一回答", "等确认了价格再回")):
-        x("INSERT OR REPLACE INTO followups(cid,item_id,note,ts,done) VALUES(?,?,?,?,0)", (c["cid"], c["_item"], note, now - 5400))
-    for r in q("SELECT parent_cid, text, ts, item_id FROM my_replies ORDER BY ts DESC LIMIT 3"):
-        x("INSERT INTO sent(ts,item_id,cid,text,status,detail) VALUES(?,?,?,?,'verified','')", (r["ts"], r["item_id"], r["parent_cid"], r["text"]))
+        db.execute("INSERT OR REPLACE INTO followups(cid,item_id,note,ts,done) VALUES(?,?,?,?,0)", (c["cid"], c["_item"], note, now - 5400))
+    for r in db.query("SELECT parent_cid, text, ts, item_id FROM my_replies ORDER BY ts DESC LIMIT 3"):
+        db.execute("INSERT INTO sent(ts,item_id,cid,text,status,detail) VALUES(?,?,?,?,'verified','')", (r["ts"], r["item_id"], r["parent_cid"], r["text"]))
     vids = demo_warm()
     for i, (n, note) in enumerate(((0, "开头三秒直接说处境，可以学"), (1, ""), (4, "模板可以直接拿来改"), (5, "评论区一半的人在问怎么接到第一单"), (8, ""))):
         v = vids[n]
-        x("""INSERT INTO ideas(vid, kind, title, author, likes, duration, ctime, link, cover, note, keyword, ts)
+        db.execute("""INSERT INTO ideas(vid, kind, title, author, likes, duration, ctime, link, cover, note, keyword, ts)
              VALUES(?,'video',?,?,?,?,?,'','',?,?,?)""",
           (v["id"], v["title"], v["author"], v["likes"], v["duration"], v["ctime"], note, DEMO_PARAMS["radar"]["keywords"][0], now - (i + 1) * 7200))
-    x("INSERT OR IGNORE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)",
+    db.execute("INSERT OR IGNORE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)",
       (vids[4]["id"], vids[4]["text"], len(re.sub(r"\s", "", vids[4]["text"])), now - 7200))
-    xmany("INSERT INTO searches(q, kind, sort, period, n, ts) VALUES(?,?,?,?,?,?)",
+    db.executemany("INSERT INTO searches(q, kind, sort, period, n, ts) VALUES(?,?,?,?,?,?)",
           [("AI 工具", "video", "1", "7", 12, now - 5400), ("口播 提词", "video", "1", "7", 12, now - 86400), ("自动字幕", "video", "0", "0", 12, now - 2 * 86400),
            ("效率", "users", "0", "0", 4, now - 3 * 86400)])
     demo_vc_ai({"id": vids[0]["id"]})
     for d in range(7):       # 「今天调了多少次接口」那一栏：给前几天也编上数
         day, part = time.strftime("%Y-%m-%d", time.localtime(now - d * 86400)), ((now - time.timezone) % 86400) / 86400 if d == 0 else 1
-        xmany("INSERT OR REPLACE INTO cli_calls(day, cmd, n, fail, secs) VALUES(?,?,?,?,?)",
+        db.executemany("INSERT OR REPLACE INTO cli_calls(day, cmd, n, fail, secs) VALUES(?,?,?,?,?)",
               [(day, cmd, max(1, int(n * part) + d % 3), 1 if (d == 2 and cmd == "comment list") else 0, round(n * part * 3.8, 1))
                for cmd, n in (("comment list", 310), ("user follower-count", 144), ("history comment", 144), ("user profile", 48), ("video list", 48),
                               ("avatar biz", 24), ("avatar profile", 24), ("avatar voice", 24), ("search video", 6))])
@@ -4361,15 +4253,15 @@ def demo_new_comment(iid):
         now = int(time.time())
         DEMO_ST["n"] += 1
         n = DEMO_ST["n"]
-        x("INSERT OR REPLACE INTO comments(cid,item_id,text,digg,ctime,nick,avatar,reply_n,first_seen,is_me,uid) VALUES(?,?,?,?,?,?,'',0,?,0,?)",
+        db.execute("INSERT OR REPLACE INTO comments(cid,item_id,text,digg,ctime,nick,avatar,reply_n,first_seen,is_me,uid) VALUES(?,?,?,?,?,?,'',0,?,0,?)",
           (demo_id(3, 9 * 10 ** 17 + n), iid, DEMO_RNG.choice(DEMO_LIVE), DEMO_RNG.choice((0, 0, 0, 1, 2)), now - DEMO_RNG.randint(3, 25),
            demo_nick(DEMO_RNG), now, f"demo-live-{n}"))
-        x("""DELETE FROM comments WHERE uid LIKE 'demo-live-%' AND cid NOT IN
+        db.execute("""DELETE FROM comments WHERE uid LIKE 'demo-live-%' AND cid NOT IN
              (SELECT cid FROM comments WHERE uid LIKE 'demo-live-%' ORDER BY first_seen DESC, cid DESC LIMIT ?)""", (DEMO_LIVE_KEEP,))
-        x("UPDATE works SET total=COALESCE(total, 0)+1, polled=? WHERE item_id=?", (now, iid))
-        w = q1("SELECT total FROM works WHERE item_id=?", (iid,))
-        x("INSERT OR REPLACE INTO comment_totals(item_id, ts, total) VALUES(?,?,?)", (iid, now, w["total"] if w else 1))
-        x("DELETE FROM comment_totals WHERE ts < ?", (now - 3 * 86400,))
+        db.execute("UPDATE works SET total=COALESCE(total, 0)+1, polled=? WHERE item_id=?", (now, iid))
+        w = db.one("SELECT total FROM works WHERE item_id=?", (iid,))
+        db.execute("INSERT OR REPLACE INTO comment_totals(item_id, ts, total) VALUES(?,?,?)", (iid, now, w["total"] if w else 1))
+        db.execute("DELETE FROM comment_totals WHERE ts < ?", (now - 3 * 86400,))
     demo_touch("comments")
 
 
@@ -4381,11 +4273,11 @@ def demo_tick():
         demo_new_comment(DEMO_RNG.choice(items))
     with DEMO_LOCK:
         now = int(time.time())
-        cur = q1("SELECT count FROM followers ORDER BY ts DESC LIMIT 1")
+        cur = db.one("SELECT count FROM followers ORDER BY ts DESC LIMIT 1")
         if cur:
             if DEMO_ST["float"] is not None:      # 两个 10 分钟的点之间只留最新的一个，曲线不会越攒越密
-                x("DELETE FROM followers WHERE ts=?", (DEMO_ST["float"],))
-            x("INSERT OR REPLACE INTO followers(ts, count) VALUES(?, ?)", (now, cur["count"] + DEMO_RNG.choice((1, 1, 1, 2, 2, 3, 0, -1))))
+                db.execute("DELETE FROM followers WHERE ts=?", (DEMO_ST["float"],))
+            db.execute("INSERT OR REPLACE INTO followers(ts, count) VALUES(?, ?)", (now, cur["count"] + DEMO_RNG.choice((1, 1, 1, 2, 2, 3, 0, -1))))
             if now - DEMO_ST["anchor"] >= 600:
                 DEMO_ST.update(anchor=now, float=None)
             else:
@@ -4400,7 +4292,7 @@ def demo_ticker():
     log(f"演示数据的模拟器已启动：每 {DEMO_TICK} 秒来一条虚构的新评论，粉丝数动一下")
     while True:
         time.sleep(DEMO_TICK)
-        if not CONN:      # 看板正在退出，数据库已经关了
+        if not db.ready:      # 看板正在退出，数据库已经关了
             return
         try:
             demo_tick()
@@ -4427,8 +4319,8 @@ def demo_search(kind, kw, sort, pt, cursor):
     start = int(cursor)
     page = items[start:start + 12]
     if cursor == "0":
-        x("INSERT INTO searches(q, kind, sort, period, n, ts) VALUES(?,?,?,?,?,?)", (kw, kind, sort, pt, len(page), now))
-        x("DELETE FROM searches WHERE id <= (SELECT MAX(id) FROM searches) - 300")
+        db.execute("INSERT INTO searches(q, kind, sort, period, n, ts) VALUES(?,?,?,?,?,?)", (kw, kind, sort, pt, len(page), now))
+        db.execute("DELETE FROM searches WHERE id <= (SELECT MAX(id) FROM searches) - 300")
     more = start + 12 < len(items)
     return {"items": page, "cursor": start + 12 if more else 0, "has_more": more, "search_id": "demo", "demo": True}
 
@@ -4438,7 +4330,7 @@ def demo_videotext(iid):
     v = vid_get(iid)
     t = (v or {}).get("text") or "（演示数据）这条视频没有预置文字稿。正常使用时，这里是这条视频的语音转写。"
     chars = len(re.sub(r"\s", "", t))
-    x("INSERT OR REPLACE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)", (iid, t, chars, int(time.time())))
+    db.execute("INSERT OR REPLACE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)", (iid, t, chars, int(time.time())))
     return {"text": t, "chars": chars, "cached": None, "demo": True}
 
 
@@ -4466,11 +4358,11 @@ def demo_reply(b):
         return 400, {"message": "回复太长了（300 字以内）"}
     now = int(time.time())
     with SEND_LOCK:
-        if q1("SELECT id FROM sent WHERE cid=? AND text=? AND ts>? AND status IN ('submitted','verified','unknown')", (cid, text, now - 86400)):
+        if db.one("SELECT id FROM sent WHERE cid=? AND text=? AND ts>? AND status IN ('submitted','verified','unknown')", (cid, text, now - 86400)):
             return 409, {"message": "这条回复刚发过，没有重复发送"}
-        sid = x("INSERT INTO sent(ts,item_id,cid,text,status,detail) VALUES(?,?,?,?,'submitted','')", (now, iid, cid, text))
-    x("INSERT OR IGNORE INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)", (cid, text, now, iid, "sent"))
-    t = threading.Timer(DEMO_VERIFY, lambda: x("UPDATE sent SET status='verified' WHERE id=?", (sid,)))
+        sid = db.execute("INSERT INTO sent(ts,item_id,cid,text,status,detail) VALUES(?,?,?,?,'submitted','')", (now, iid, cid, text))
+    db.execute("INSERT OR IGNORE INTO my_replies(parent_cid,text,ts,item_id,source) VALUES(?,?,?,?,?)", (cid, text, now, iid, "sent"))
+    t = threading.Timer(DEMO_VERIFY, lambda: db.execute("UPDATE sent SET status='verified' WHERE id=?", (sid,)))
     t.daemon = True
     t.start()
     return {"status": "submitted", "message": "演示模式：没有真的发到抖音，只在演示数据里记了一笔", "demo": True}
@@ -4483,7 +4375,7 @@ def demo_refresh(b):
         iid = str(b.get("item") or "")
         if not iid.isdigit():
             return 400, {"message": "参数不对"}
-        if q1("SELECT 1 FROM works WHERE item_id=?", (iid,)):
+        if db.one("SELECT 1 FROM works WHERE item_id=?", (iid,)):
             demo_new_comment(iid)
         ITEM_STATUS[iid] = {"state": "done", "err": "", "ts": time.time()}
     elif what == "all":
@@ -4541,27 +4433,25 @@ def demo_vc_ai(b):
     msgs, texts = ai_messages(snap)
     usage = {"prompt": int(sum(len(m["content"]) for m in msgs) * 0.6), "completion": int(len(json.dumps(result, ensure_ascii=False)) * 0.6), "cache": 0}
     now = int(time.time())
-    x("""INSERT INTO vc_ai(snapshot_id, vid, ts, model, prompt_tokens, completion_tokens, cache_tokens, cost, sent, data)
+    db.execute("""INSERT INTO vc_ai(snapshot_id, vid, ts, model, prompt_tokens, completion_tokens, cache_tokens, cost, sent, data)
          VALUES(?,?,?,?,?,?,0,?,?,?)""",
       (snap["id"], vid, now, DEMO_MODEL, usage["prompt"], usage["completion"], ai_cost(ai_model(), usage, now), len(texts),
        json.dumps(result, ensure_ascii=False)))
-    x("""DELETE FROM vc_ai WHERE snapshot_id=? AND id NOT IN
+    db.execute("""DELETE FROM vc_ai WHERE snapshot_id=? AND id NOT IN
          (SELECT id FROM vc_ai WHERE snapshot_id=? ORDER BY ts DESC, id DESC LIMIT 3)""", (snap["id"], snap["id"]))
     return {"ai": ai_latest(snap["id"]), "cached": False, "demo": True}
 
 
 def demo_boot(data_dir=None):
     """进演示模式：数据目录换成一个新的临时文件夹（绝不用真的 data/），写入虚构数据。返回这个文件夹。"""
-    global DEMO, DATA_DIR, DB_PATH, CONN
+    global DEMO, DATA_DIR, DB_PATH
     own = not data_dir
     path = data_dir or tempfile.mkdtemp(prefix="dy-dash-demo-")
     if os.path.realpath(path) == os.path.realpath(os.path.join(BASE, "data")):
         raise RuntimeError("演示模式不能用真的 data 目录")
     DEMO, DATA_DIR, DB_PATH = True, path, os.path.join(path, "dashboard.db")
     DEMO_ST.update(dir=path, own=own)
-    if CONN:
-        CONN.close()
-        CONN = None
+    db.close()
     db_init()
     demo_seed()
     an_boot()
@@ -4574,15 +4464,11 @@ def demo_stop(*_a):
 
 def demo_cleanup():
     """退出时把自己建的那个临时文件夹删掉（只删演示模式自己建的，别的一概不碰）。"""
-    global CONN
     path = DEMO_ST["dir"]
     if not (DEMO and DEMO_ST["own"] and path and os.path.basename(path).startswith("dy-dash-demo-")):
         return
     try:
-        if CONN:
-            with _dblock:
-                CONN.close()
-                CONN = None
+        db.close()
     except sqlite3.Error:
         pass
     shutil.rmtree(path, ignore_errors=True)
@@ -4594,11 +4480,11 @@ XHS_REPLY_LOCK = threading.Lock()
 
 
 def xhs_catalog(profile):
-    return (kv_get(f"opencli:{profile}:xiaohongshu") or {}).get("items", [])
+    return (db.get(f"opencli:{profile}:xiaohongshu") or {}).get("items", [])
 
 
 def xhs_snapshot(profile, iid):
-    return kv_get(f"xhs:comments:{profile}:{iid}") or {}
+    return db.get(f"xhs:comments:{profile}:{iid}") or {}
 
 
 def xhs_command(profile, action, iid, *extra):
@@ -4615,27 +4501,27 @@ def xhs_sync(profile):
     state = {"done": 0, "errors": {}, "started": int(time.time())}
     try:
         key = f"opencli:{profile}:xiaohongshu"
-        archive = kv_get(key) or {}
+        archive = db.get(key) or {}
         if not archive or time.time() - archive.get("synced_at", 0) > 300:
             try:
                 archive = platform_bridge.read_items({"profile": profile, "platform": "xiaohongshu"})
-                kv_set(key, {**archive, "synced_at": int(time.time())})
+                db.set(key, {**archive, "synced_at": int(time.time())})
             except platform_bridge.BridgeError:
                 if not archive:
                     raise
                 state["catalog_cached"] = True
         works = archive["items"]
         state["total"] = len(works)
-        kv_set(state_key, state)
+        db.set(state_key, state)
         # Zero comes from the creator's own note counters. Open each nonzero discussion to its end.
         pending = []
         for w in works:
             if str(w.get("comments")) == "0" and not state.get("catalog_cached"):
-                kv_set(f"xhs:comments:{profile}:{w['id']}", {"rows": [], "total": 0, "synced_at": int(time.time())})
+                db.set(f"xhs:comments:{profile}:{w['id']}", {"rows": [], "total": 0, "synced_at": int(time.time())})
                 state["done"] += 1
             else:
                 pending.append(w["id"])
-        kv_set(state_key, state)
+        db.set(state_key, state)
         for start in range(0, len(pending), 5):
             ids = pending[start:start + 5]
             args = [*platform_bridge.profile_args(profile), "tzfilm-xiaohongshu", "comments-group",
@@ -4649,25 +4535,25 @@ def xhs_sync(profile):
                 if data.get("error") or not isinstance(data.get("rows"), list):
                     state["errors"][iid] = data.get("error") or "这篇笔记未完成。"
                     continue
-                kv_set(f"xhs:comments:{profile}:{iid}", {**data, "synced_at": int(time.time())})
+                db.set(f"xhs:comments:{profile}:{iid}", {**data, "synced_at": int(time.time())})
                 state["done"] += 1
-            kv_set(state_key, state)
+            db.set(state_key, state)
             if any("要求验证" in msg for msg in state["errors"].values()):
                 break
     except Exception as exc:
         state["error"] = str(exc)[:180]
     finally:
         state["finished"] = int(time.time())
-        kv_set(state_key, state)
+        db.set(state_key, state)
         XHS_SYNC_LOCK.release()
 
 
 def api_xhs_sync(_body):
-    profile = kv_get("opencli:last_profile")
+    profile = db.get("opencli:last_profile")
     if DEMO or not profile:
         return 409, {"message": "请先在平台接入中选好已登录的浏览器。"}
     if XHS_SYNC_LOCK.acquire(blocking=False):
-        kv_set(f"xhs:sync:{profile}", {"done": 0, "started": int(time.time())})
+        db.set(f"xhs:sync:{profile}", {"done": 0, "started": int(time.time())})
         threading.Thread(target=xhs_sync, args=(profile,), daemon=True).start()
     return {"running": True}
 
@@ -4675,7 +4561,7 @@ def api_xhs_sync(_body):
 def api_xhs_comments(qs):
     if DEMO:
         return 409, {"message": "请在正式工作台里读取小红书笔记。"}
-    profile = kv_get("opencli:last_profile")
+    profile = db.get("opencli:last_profile")
     iid = qs.get("item")
     notes, selected = [], {}
     for w in xhs_catalog(profile):
@@ -4687,11 +4573,11 @@ def api_xhs_comments(qs):
                         "total": data.get("total")}
     if iid and not selected:
         return 404, {"message": "当前账号没有这条笔记。"}
-    return {"notes": notes, **selected, "sync": kv_get(f"xhs:sync:{profile}") or {}, "running": XHS_SYNC_LOCK.locked()}
+    return {"notes": notes, **selected, "sync": db.get(f"xhs:sync:{profile}") or {}, "running": XHS_SYNC_LOCK.locked()}
 
 
 def api_xhs_reply(b):
-    profile = kv_get("opencli:last_profile")
+    profile = db.get("opencli:last_profile")
     iid, cid, text = b.get("item"), b.get("cid"), b.get("text")
     check = b.get("check") is True
     if DEMO or (not check and b.get("confirmed") is not True):
@@ -4706,11 +4592,11 @@ def api_xhs_reply(b):
     with XHS_REPLY_LOCK:
         import hashlib
         key = f"xhs:reply:{profile}:{iid}:{cid}:" + hashlib.sha256(text.encode()).hexdigest()
-        previous = kv_get(key)
+        previous = db.get(key)
         if not check and previous and time.time() - previous["ts"] < 86400:
             return 409, {"message": "这条回复已提交过，请先在小红书核对。"}
         if not check:
-            kv_set(key, {"status": "unknown", "ts": int(time.time())})
+            db.set(key, {"status": "unknown", "ts": int(time.time())})
         try:
             result = xhs_command(profile, "reply-check" if check else "reply", iid, "--cid", cid, "--text=" + text)
         except platform_bridge.BridgeError as error:
@@ -4718,7 +4604,7 @@ def api_xhs_reply(b):
         if check and result.get("status") == "ready":
             return {"status": "ready", "message": "已核对收件人、填入文字并取消。"}
         if not check and result.get("status") == "submitted":
-            kv_set(key, {"status": "submitted", "ts": int(time.time())})
+            db.set(key, {"status": "submitted", "ts": int(time.time())})
             return {"status": "submitted", "message": "小红书已确认发送。同步评论后可以查看最新回复。"}
         return 502, {"message": "未拿到平台回执，请先到小红书核对。"}
 
@@ -4729,9 +4615,9 @@ def cache_weixin_drafts(appid, result):
     if "overview" in result:
         snapshot["overview_at"] = snapshot["synced_at"]
     else:
-        previous = kv_get(f"opencli:weixin:{appid}") or {}
+        previous = db.get(f"opencli:weixin:{appid}") or {}
         snapshot.update({k: previous[k] for k in ("overview", "overview_at") if k in previous})
-    kv_set(f"opencli:weixin:{appid}", snapshot)
+    db.set(f"opencli:weixin:{appid}", snapshot)
     return snapshot
 
 
@@ -4754,21 +4640,21 @@ def api_opencli(qs):
                 # The creator catalogue includes some works outside the official
                 # published list. Link only a catalogue that overlaps this account.
                 items = result["items"]
-                own_ids = {r["item_id"] for r in q("SELECT item_id FROM works WHERE ord<999")}
+                own_ids = {r["item_id"] for r in db.query("SELECT item_id FROM works WHERE ord<999")}
                 if own_ids and not any(row["aweme_id"] in own_ids for row in items):
                     return 409, {"message": "当前浏览器的作品目录与本机账号不匹配，保留上次同步的数据。"}
                 ordered = sorted(items, key=lambda row: row.get("published_at") or int(row["aweme_id"]) >> 32, reverse=True)
-                with _dblock, CONN:
+                with db.transaction():
                     # Keep historical comments, but rank the current catalogue first.
-                    CONN.execute("UPDATE works SET ord=?", (max(999, len(ordered)),))
-                    CONN.executemany("""INSERT INTO works(item_id,created,ord,source_title,total) VALUES(?,?,?,?,?)
+                    db.execute("UPDATE works SET ord=?", (max(999, len(ordered)),))
+                    db.executemany("""INSERT INTO works(item_id,created,ord,source_title,total) VALUES(?,?,?,?,?)
                                      ON CONFLICT(item_id) DO UPDATE SET ord=excluded.ord,
                                      source_title=COALESCE(excluded.source_title,works.source_title),
                                      total=COALESCE(excluded.total,works.total)""", [
                         (row["aweme_id"], row.get("published_at") or int(row["aweme_id"]) >> 32, i,
                          row.get("title") or None, row.get("comment_count")) for i, row in enumerate(ordered)])
-            kv_set(f"opencli:{profile}:{platform}", result)
-            kv_set("opencli:last_profile", profile)
+            db.set(f"opencli:{profile}:{platform}", result)
+            db.set("opencli:last_profile", profile)
         return result
     except platform_bridge.BridgeError as error:
         return error.status, error.payload()
@@ -4778,7 +4664,7 @@ def api_opencli_status(_qs):
     if DEMO:
         return 409, {"message": "请在正式工作台里连接账号。"}
     try:
-        return {**platform_bridge.profiles(), "preferred_profile": kv_get("opencli:last_profile")}
+        return {**platform_bridge.profiles(), "preferred_profile": db.get("opencli:last_profile")}
     except platform_bridge.BridgeError as error:
         return error.status, error.payload()
 
@@ -4786,19 +4672,19 @@ def api_opencli_status(_qs):
 def api_opencli_snapshot(qs):
     if DEMO:
         return 409, {"message": "请在正式工作台里读取账号数据。"}
-    profile = qs.get("profile") or kv_get("opencli:last_profile")
+    profile = qs.get("profile") or db.get("opencli:last_profile")
     try:
         platform_bridge.profile_args(profile)
     except platform_bridge.BridgeError as error:
         return error.status, error.payload()
     snapshots = {}
     if profile:
-        snapshots = {site: kv_get(f"opencli:{profile}:{site}") for site in PLATFORM_SNAPSHOTS}
+        snapshots = {site: db.get(f"opencli:{profile}:{site}") for site in PLATFORM_SNAPSHOTS}
     try:
         appid, _ = weixin_drafts.connection(Path(DATA_DIR) / "weixin-connection.dpapi")
     except platform_bridge.BridgeError:
         return {"profile": profile, "snapshots": snapshots, "weixin_configured": False}
-    snapshots["weixin"] = kv_get(f"opencli:weixin:{appid}")
+    snapshots["weixin"] = db.get(f"opencli:weixin:{appid}")
     return {"profile": profile, "snapshots": snapshots, "weixin_configured": True}
 
 
