@@ -36,13 +36,13 @@ import urllib.error
 import urllib.request
 import webbrowser
 from collections import Counter, defaultdict
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 # 启动脚本使用 -I。只在导入本项目的相邻模块时加入脚本目录。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import platform_bridge
+    from dashboard_http import DashboardHTTP, SERVER_VERSION
     from analysis_jobs import AnalysisJobs, Cancelled
     from comment_analysis import (
         AT_RE, DEFAULT_TOPICS, EMO_RE, URL_RE, classify_comments, compile_topics, hot_words, mark_regulars, public_comment
@@ -4223,169 +4223,21 @@ POST_ROUTES = {"/api/xhs/sync": platforms.start_xhs_sync, "/api/xhs/reply": plat
                "/api/an/estimate": api_an_estimate, "/api/an/start": api_an_start, "/api/an/cancel": api_an_cancel,
                "/api/an/report/delete": api_an_report_delete, "/api/opencli/preview": api_platform_preview,
                "/api/opencli/weixin/connect": platforms.connect_weixin}
-# 网页只许加载本机的脚本和样式；图片（头像、封面）和试听音频来自抖音的 https 地址。不许被别的网页套在框里。
-CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; "
-       "media-src https:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-CTYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
-          ".png": "image/png", ".ico": "image/x-icon", ".html": "text/html; charset=utf-8"}
+def receive_platform_submission(stream, connection, total, content_type):
+    if DEMO:
+        return 409, {"message": "请在正式工作台里连接账号。"}
+    return platform_bridge.receive_submission(DATA_DIR, stream, connection, total, content_type)
 
 
-class Handler(BaseHTTPRequestHandler):
-    server_version = "DyDash/1.0"
-    protocol_version = "HTTP/1.1"
+def report_http_error(path, error):
+    log("接口出错", traceback.format_exc())
+    note_error("看板服务 · " + path, f"{type(error).__name__}: {error}")
 
-    def log_message(self, fmt, *args):  # 安静一点
-        pass
 
-    def _host_ok(self):
-        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
-        return host in ("127.0.0.1", "localhost")
-
-    def _send(self, code, payload, ctype="application/json; charset=utf-8"):
-        if isinstance(payload, (dict, list)):
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        elif isinstance(payload, str):
-            data = payload.encode("utf-8")
-        else:
-            data = payload or b""
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", CSP)
-        self.send_header("X-Frame-Options", "DENY")
-        self.end_headers()
-        self.wfile.write(data)
-
-    def _authed(self):
-        return secrets.compare_digest(self.headers.get("X-Dash-Token") or "", TOKEN)
-
-    def _call(self, fn, arg):
-        try:
-            res = fn(arg)
-            code, payload = res if isinstance(res, tuple) else (200, res)
-        except Exception as e:  # noqa: BLE001
-            log("接口出错", traceback.format_exc())
-            note_error("看板服务 · " + urlparse(self.path).path, f"{type(e).__name__}: {e}")
-            code, payload = 500, {"message": f"服务出错：{e}"}
-        self._send(code, payload)
-
-    def do_GET(self):
-        if not self._host_ok():
-            return self._send(403, {"message": "只允许本机访问"})
-        u = urlparse(self.path)
-        if u.path in ("/", "/index.html"):
-            with open(os.path.join(STATIC, "index.html"), encoding="utf-8") as f:
-                return self._send(200, f.read().replace("__DASH_TOKEN__", TOKEN), "text/html; charset=utf-8")
-        if u.path.startswith("/static/"):
-            name = u.path[len("/static/"):]
-            fp = os.path.join(STATIC, name)
-            if not re.fullmatch(r"[\w.\-]+", name) or not os.path.isfile(fp):
-                return self._send(404, {"message": "没有这个文件"})
-            with open(fp, "rb") as f:
-                return self._send(200, f.read(), CTYPES.get(os.path.splitext(name)[1], "application/octet-stream"))
-        if u.path == "/favicon.ico":
-            return self._send(204, b"", "image/x-icon")
-        route = GET_ROUTES.get(u.path)
-        if not route:
-            return self._send(404, {"message": "没有这个接口"})
-        if not self._authed():
-            return self._send(403, {"message": "令牌不对，刷新页面再试"})
-        self._call(route, {k: v[0] for k, v in parse_qs(u.query).items()})
-
-    def _reject_post(self, message):
-        # A reset with unread request bytes can discard the 403 response on Windows.
-        # Only drain small JSON requests, bounded in both bytes and waiting time.
-        self.close_connection = True
-        self._send(403, {"message": message})
-        try:
-            self.connection.shutdown(socket.SHUT_WR)
-            length = int(self.headers.get("Content-Length") or 0)
-            if 0 < length <= 65536:
-                self.connection.settimeout(0.5)
-                self.rfile.read(length)
-        except (OSError, ValueError):
-            pass
-
-    def do_POST(self):
-        if not self._host_ok():
-            return self._reject_post("只允许本机访问")
-        origin = self.headers.get("Origin")
-        if origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
-            return self._reject_post("来源不对")
-        if not self._authed():
-            return self._reject_post("令牌不对，刷新页面再试")
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = -1
-        if n < 0:
-            self.close_connection = True
-            return self._send(400, {"message": "请求长度不正确"})
-        path = urlparse(self.path).path
-        if path == "/api/opencli/submit":
-            self.close_connection = True
-            return self._call(self._opencli_submit, n)
-        if n > 65536:
-            return self._send(413, {"message": "请求太大"})
-        try:
-            b = json.loads(self.rfile.read(n) or b"{}") if n else {}
-        except ValueError:
-            return self._send(400, {"message": "请求格式不对"})
-        route = POST_ROUTES.get(path)
-        if not route or not isinstance(b, dict):
-            return self._send(404, {"message": "没有这个接口"})
-        self._call(route, b)
-
-    def _opencli_submit(self, total):
-        if DEMO:
-            return 409, {"message": "请在正式工作台里连接账号。"}
-        bridge = platform_bridge
-        if total > 4 + bridge.MAX_METADATA + bridge.MAX_MEDIA + 9 * bridge.MAX_IMAGE:
-            return 413, {"message": "投稿素材过大。"}
-        if total < 4 or self.headers.get("Content-Type") != "application/octet-stream":
-            return 400, {"message": "投稿内容格式不正确。"}
-        if not bridge.LOCK.acquire(blocking=False):
-            return 409, {"message": "另一条投稿还在处理，请等它结束。"}
-        previous_timeout = self.connection.gettimeout()
-        try:
-            # Four bytes for the UTF-8 JSON length, then metadata and raw files.
-            self.connection.settimeout(30)
-            header_size = int.from_bytes(self.rfile.read(4), "big")
-            if not 0 < header_size <= min(total - 4, bridge.MAX_METADATA):
-                return 400, {"message": "投稿内容格式不正确。"}
-            data = json.loads(self.rfile.read(header_size))
-            files = bridge.submission_metadata(data)
-            if sum(file["size"] for file in files) != total - 4 - header_size:
-                return 400, {"message": "素材长度不正确。"}
-            with tempfile.TemporaryDirectory(prefix="opencli-upload-", dir=DATA_DIR) as folder:
-                paths = []
-                for index, file in enumerate(files, 1):
-                    path = os.path.join(folder, f"{file['kind']}-{index}{file['ext']}")
-                    remaining = file["size"]
-                    with open(path, "wb") as output:
-                        while remaining:
-                            chunk = self.rfile.read(min(remaining, 1024 * 1024))
-                            if not chunk:
-                                return 400, {"message": "素材传输已中断，请重新选择文件。"}
-                            output.write(chunk)
-                            remaining -= len(chunk)
-                    paths.append(path)
-                self.connection.settimeout(previous_timeout)
-                return bridge.submit(data, paths)
-        except bridge.BridgeError as error:
-            return error.status, error.payload()
-        except ValueError:
-            return 400, {"message": "投稿内容格式不正确。"}
-        except TimeoutError:
-            return 408, {"message": "素材传输超时，请重试。"}
-        except OSError:
-            return 500, {"message": "本机无法暂存素材，请检查磁盘空间和工作台目录权限。"}
-        finally:
-            self.connection.settimeout(previous_timeout)
-            bridge.LOCK.release()
+def create_http_server(port):
+    return DashboardHTTP((HOST, port), token=TOKEN, static_dir=STATIC, get_routes=GET_ROUTES, post_routes=POST_ROUTES,
+                         stream_routes={"/api/opencli/submit": receive_platform_submission},
+                         report_error=report_http_error)
 
 
 def port_in_use(port):
@@ -4401,7 +4253,7 @@ def open_dashboard(url):
         try:
             conn.request("GET", "/")
             response = conn.getresponse()
-            if response.status == 200 and response.getheader("Server", "").startswith(Handler.server_version + " "):
+            if response.status == 200 and response.getheader("Server", "").startswith(SERVER_VERSION + " "):
                 return webbrowser.open(url)
         except (OSError, http.client.HTTPException):
             pass
@@ -4409,12 +4261,6 @@ def open_dashboard(url):
             conn.close()
         time.sleep(0.2)
     return False
-
-
-class DashServer(ThreadingHTTPServer):
-    daemon_threads = True
-    # Windows 上「地址复用」的意思和别的系统不一样：开着它，第二个看板也能占上同一个端口，两个一起乱。那边不开。
-    allow_reuse_address = not IS_WIN
 
 
 def main():
@@ -4437,7 +4283,7 @@ def main():
     if port_in_use(PORT):
         return already()
     try:
-        srv = DashServer((HOST, PORT), Handler)
+        srv = create_http_server(PORT)
     except OSError:   # 两个看板几乎同时启动：上面的检查都过了，后到的这个占不上端口
         return already()
     if demo:

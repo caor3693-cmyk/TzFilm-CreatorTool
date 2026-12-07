@@ -389,7 +389,7 @@ check(not any(k in demo_fns for k in ("GATE.", "run_cli(", "subprocess.", "urlop
 
 # ------------------------------------------------------------------ 5. HTTP
 print("5. 演示模式下的安全设置和平时完全一样")
-srv = server.DashServer(("127.0.0.1", 0), server.Handler)
+srv = server.create_http_server(0)
 port = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 
@@ -476,13 +476,17 @@ check("https://www.python.org/downloads/" in tail and "Add python.exe to PATH" i
       and "pause" in bat[:bat.index(":nopython")] and not re.search(r"(?im)^\s*(del|rd|rmdir|erase|format|reg|powershell|curl|start)\b", bat),
       "找不到 Python 时用中文说清楚去哪装；启动失败时窗口不会一闪就没；脚本里没有删除、下载、改注册表之类的命令")
 check("server.py 启动时自己会查端口" in bat and "port_in_use(PORT)" in ast.get_source_segment(src, fn["main"])
-      and "except OSError" in ast.get_source_segment(src, fn["main"]) and server.DashServer.allow_reuse_address == (os.name != "nt")
-      and server.DashServer.daemon_threads is True, "已经开着时再启动：不开第二个，只把浏览器再打开一次（端口检查 + 占不上端口时同样处理）")
+      and "except OSError" in ast.get_source_segment(src, fn["main"]) and type(srv).allow_reuse_address == (os.name != "nt")
+      and type(srv).daemon_threads is True, "已经开着时再启动：不开第二个，只把浏览器再打开一次（端口检查 + 占不上端口时同样处理）")
 calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
 opens = [c for c in calls if (isinstance(c.func, ast.Name) and c.func.id == "open")
          or (isinstance(c.func, ast.Attribute) and c.func.attr == "fdopen")]
 ok_open = lambda c: any(k.arg == "encoding" for k in c.keywords) or any(isinstance(a, ast.Constant) and isinstance(a.value, str) and "b" in a.value for a in c.args[1:2])  # noqa: E731
-check(len(opens) >= 5 and all(ok_open(c) for c in opens), "server.py 里每一处读写文件，要么写明 encoding=\"utf-8\"，要么是二进制方式（Windows 默认编码是 GBK）")
+for filename in ("dashboard_http.py", "platform_bridge.py"):
+    other = ast.parse(open(os.path.join(PROJECT, filename), encoding="utf-8").read())
+    opens.extend(node for node in ast.walk(other) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == "open")
+check(opens and all(ok_open(c) for c in opens), "服务、静态资源和投稿暂存按 UTF-8 或二进制读写")
 runs = [c for c in calls if isinstance(c.func, ast.Attribute) and c.func.attr == "run" and isinstance(c.func.value, ast.Name) and c.func.value.id == "subprocess"]
 kw_names = lambda c: {k.arg for k in c.keywords}  # noqa: E731
 check(len(runs) == 5 and all("creationflags" in kw_names(c) or None in kw_names(c) for c in runs) and '"creationflags": NO_WINDOW' in src

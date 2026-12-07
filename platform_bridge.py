@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import threading
+import tempfile
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,7 +30,7 @@ MAX_IMAGE = 32 * 1024 * 1024
 MAX_METADATA = 128 * 1024
 FIELD_LIMITS = {"douyin": (30, 1000), "weixin": (64, 12000), "xiaohongshu": (20, 1000)}
 BEIJING = timezone(timedelta(hours=8))
-LOCK = threading.Lock()
+_SUBMISSION_LOCK = threading.Lock()
 DAEMON_LOCK = threading.Lock()
 PROFILE_LOCKS = {}
 BACKGROUND_WINDOWS = {}
@@ -317,3 +318,50 @@ def submit(data, paths):
     if platform == "xiaohongshu" and operation == "publish" and status == "发布成功":
         return {"message": "OpenCLI 已报告投稿成功，请在小红书创作服务平台查看审核和发布状态。"}
     raise BridgeError(502, "OpenCLI 没有返回可确认的回执。请先到平台后台核对，再决定是否重试。")
+
+
+def receive_submission(data_dir, stream, connection, total, content_type):
+    """Validate and stage the confirmed upload, then pass it to the platform once."""
+    if total > 4 + MAX_METADATA + MAX_MEDIA + 9 * MAX_IMAGE:
+        return 413, {"message": "投稿素材过大。"}
+    if total < 4 or content_type != "application/octet-stream":
+        return 400, {"message": "投稿内容格式不正确。"}
+    if not _SUBMISSION_LOCK.acquire(blocking=False):
+        return 409, {"message": "另一条投稿还在处理，请等它结束。"}
+    previous_timeout = connection.gettimeout()
+    try:
+        # Four bytes for the UTF-8 JSON length, then metadata and raw files.
+        connection.settimeout(30)
+        header_size = int.from_bytes(stream.read(4), "big")
+        if not 0 < header_size <= min(total - 4, MAX_METADATA):
+            return 400, {"message": "投稿内容格式不正确。"}
+        data = json.loads(stream.read(header_size))
+        files = submission_metadata(data)
+        if sum(file["size"] for file in files) != total - 4 - header_size:
+            return 400, {"message": "素材长度不正确。"}
+        with tempfile.TemporaryDirectory(prefix="opencli-upload-", dir=data_dir) as folder:
+            paths = []
+            for index, file in enumerate(files, 1):
+                path = os.path.join(folder, f"{file['kind']}-{index}{file['ext']}")
+                remaining = file["size"]
+                with open(path, "wb") as output:
+                    while remaining:
+                        chunk = stream.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            return 400, {"message": "素材传输已中断，请重新选择文件。"}
+                        output.write(chunk)
+                        remaining -= len(chunk)
+                paths.append(path)
+            connection.settimeout(previous_timeout)
+            return submit(data, paths)
+    except BridgeError as error:
+        return error.status, error.payload()
+    except ValueError:
+        return 400, {"message": "投稿内容格式不正确。"}
+    except TimeoutError:
+        return 408, {"message": "素材传输超时，请重试。"}
+    except OSError:
+        return 500, {"message": "本机无法暂存素材，请检查磁盘空间和工作台目录权限。"}
+    finally:
+        connection.settimeout(previous_timeout)
+        _SUBMISSION_LOCK.release()

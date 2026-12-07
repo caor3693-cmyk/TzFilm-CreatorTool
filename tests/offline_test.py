@@ -1018,14 +1018,14 @@ check(failed["state"] == "error" and failed["report_id"] is None
 check(run_task("pulse", {})["state"] == "done", "报告提交失败后，同一个工作线程仍能完成下一项任务")
 
 print("13. HTTP：只认本机 + 令牌 + 来源，带安全响应头")
-srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+srv = server.create_http_server(0)
 port = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
 def http(path, method="GET", headers=None, body=None):
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, headers=headers or {},
-                                 data=json.dumps(body).encode() if body is not None else None)
+                                 data=body if body is None or isinstance(body, bytes) else json.dumps(body).encode())
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, dict(resp.headers), resp.read().decode()
@@ -1226,6 +1226,33 @@ for path in GETS:
     check(http(path)[0] == 403, f"不带令牌访问 {path} → 403")
     check(http(path + ("&" if "?" in path else "?") + "token=" + server.TOKEN)[0] == 403, f"令牌放在网址里也不认 {path}")
 T = {"X-Dash-Token": server.TOKEN}
+
+metadata = {"platform": "douyin", "operation": "draft", "title": "样例", "content": "正文",
+            "profile": "fixture", "confirmed": True, "visibility": "private",
+            "files": [{"kind": "video", "ext": ".mp4", "size": 8}]}
+header = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+frame = len(header).to_bytes(4, "big") + header
+upload_headers = {**T, "Content-Type": "application/octet-stream"}
+staged = []
+
+
+def fake_submit(data, paths):
+    assert data == metadata and len(paths) == 1
+    with open(paths[0], "rb") as source:
+        assert source.read() == b"fakefile"
+    staged.extend(paths)
+    return {"message": "模拟上传"}
+
+
+with patch.object(server.platform_bridge, "submit", side_effect=fake_submit) as send:
+    check(http("/api/opencli/submit", method="POST", body=frame + b"fakefile",
+               headers={"Content-Type": "application/octet-stream"})[0] == 403 and not send.called,
+          "上传流走与 JSON 写操作相同的令牌校验")
+    check(http("/api/opencli/submit", method="POST", body=frame + b"short", headers=upload_headers)[0] == 400
+          and not send.called, "素材长度不一致时只返回错误")
+    check(http("/api/opencli/submit", method="POST", body=frame + b"fakefile", headers=upload_headers)[0] == 200
+          and send.call_count == 1 and staged and not any(os.path.exists(path) for path in staged),
+          "通过真实本地上传入口一次提交模拟素材，完成后清理暂存文件")
 check(http("/api/insights?days=7", headers=T)[0] == 200, "带令牌 → 200")
 check(http("/api/state", headers={**T, "Host": "evil.example.com"})[0] == 403, "Host 不是本机 → 403")
 J = {**T, "Content-Type": "application/json"}
