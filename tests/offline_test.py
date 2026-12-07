@@ -10,6 +10,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, PROJECT)
 import server  # noqa: E402
 from comment_analysis import hot_words, is_ask  # noqa: E402
+import deepseek_client as ai_client  # noqa: E402
 
 CALLS = []
 SCRIPT = {}
@@ -587,8 +588,8 @@ def reply(content, status=200, finish="stop", usage=None):
                                                "prompt_cache_hit_tokens": 1000, "prompt_cache_miss_tokens": 4000}})
 
 
-server.deepseek_post = fake_post
-check(server.AI_URL == "https://api.deepseek.com/chat/completions" and server.AI_DEFAULT_MODEL == "deepseek-flash",
+server.deepseek._post = fake_post
+check(ai_client.AI_URL == "https://api.deepseek.com/chat/completions" and ai_client.AI_DEFAULT_MODEL == "deepseek-flash",
       "请求地址和默认模型是官方文档里的")
 pub = server.api_settings({})["ai"]
 check(pub["configured"] is False and pub["tail"] == "" and server.api_analysis({"id": S2})["ai_ready"] is False,
@@ -600,6 +601,18 @@ check(server.api_settings_ai({"key": "短"})[0] == 400 and server.api_settings_a
       "明显不对的 key 不让存")
 r = server.api_settings_ai({"key": "  " + KEY + "\n"})
 sp = os.path.join(server.DATA_DIR, "secrets.json")
+check(server.api_settings_ai({"clear": True, "model": "|"})[0] == 400 and server.deepseek.key()[0] == KEY,
+      "设置请求校验失败时保留原 key")
+with patch.object(ai_client.os, "replace", side_effect=OSError("fixture: replace failed")):
+    try:
+        server.api_settings_ai({"key": "sk-fixture-key-never-replace"})
+    except OSError:
+        pass
+    else:
+        raise AssertionError("应触发模拟的密钥文件写入异常")
+check(server.deepseek.key()[0] == KEY and not list(ai_client.Path(server.DATA_DIR).glob(".secrets-*.tmp")),
+      "密钥写入失败时保留旧值并清理暂存文件")
+
 check(r["ai"] == {**r["ai"], "configured": True, "source": "file", "tail": "WXYZ"} and KEY not in json.dumps(r),
       "存 key：只回「已设置 · 末 4 位」，不把 key 吐回来")
 private = server.SYS["private_dir"] if os.name == "nt" else stat.S_IMODE(os.stat(sp).st_mode) == 0o600
@@ -672,11 +685,11 @@ WED_10 = int(time.mktime(time.strptime("2026-12-02 10:00", "%Y-%m-%d %H:%M")))  
 SUN_10 = int(time.mktime(time.strptime("2026-12-06 10:00", "%Y-%m-%d %H:%M")))
 usage = {"prompt": 5000, "completion": 800, "cache": 1000}
 if time.strftime("%z") == "+0800":
-    check(server.ai_cost("deepseek-flash", usage, WED_10) == 0.01444 and server.ai_cost("deepseek-flash", usage, SUN_10) == 0.00722,
+    check(ai_client.ai_cost("deepseek-flash", usage, WED_10) == 0.01444 and ai_client.ai_cost("deepseek-flash", usage, SUN_10) == 0.00722,
           "费用按官方价格算：高峰时段 ¥0.01444，空闲时段减半")
-    check(server.ai_peak(WED_10) and not server.ai_peak(WED_10 + 3 * 3600) and not server.ai_peak(SUN_10), "高峰 = 工作日 9–12、14–18 点（北京时间）")
-check(server.ai_cost("deepseek-v4-flash", usage, SUN_10) == server.ai_cost("deepseek-flash", usage, SUN_10)
-      and server.ai_cost("some-new-model", usage, SUN_10) is None, "旧模型名按 Flash 算；不认识的模型不估价，只显示 tokens")
+    check(ai_client.ai_peak(WED_10) and not ai_client.ai_peak(WED_10 + 3 * 3600) and not ai_client.ai_peak(SUN_10), "高峰 = 工作日 9–12、14–18 点（北京时间）")
+check(ai_client.ai_cost("deepseek-v4-flash", usage, SUN_10) == ai_client.ai_cost("deepseek-flash", usage, SUN_10)
+      and ai_client.ai_cost("some-new-model", usage, SUN_10) is None, "旧模型名按 Flash 算；不认识的模型不估价，只显示 tokens")
 check(ai["cost"] in (0.01444, 0.00722) and ai["model"] == "deepseek-flash", "这次总结的费用记下来了")
 r2 = server.api_analysis_ai({"id": S2})
 check(r2["cached"] is True and len(SENT) == 1 and r2["ai"]["result"] == res, "再看直接用存下的，不重复调用")
@@ -735,7 +748,7 @@ def J(obj, **kw):
     return reply(json.dumps(obj, ensure_ascii=False), **kw)
 
 
-server.deepseek_post = router
+server.deepseek._post = router
 server.api_settings_ai({"clear": True})
 os.environ.pop("DEEPSEEK_API_KEY", None)
 st = server.api_settings({})
@@ -1264,7 +1277,7 @@ for path in ("/api/snippet", "/api/idea", "/api/topics", "/api/searches", "/api/
 check(http("/api/snippet", "POST", J, {"text": "测试一条"})[0] == 200, "带令牌的正常请求 → 200")
 check(http("/api/reply", "POST", J, {"item": "100", "cid": "6", "text": "hi"})[0] == 400, "走 HTTP 发回复，没确认照样被拒")
 leaks = [p for p in GETS + ("/",) if KEY in http(p, headers=T)[2]]
-check(server.ai_key()[0] == KEY and not leaks, "填了 key 以后，把所有读接口和首页翻一遍，哪个都不会把 key 带给浏览器")
+check(server.deepseek.key()[0] == KEY and not leaks, "填了 key 以后，把所有读接口和首页翻一遍，哪个都不会把 key 带给浏览器")
 code, _h, text = http("/api/settings/ai", "POST", J, {"model": "deepseek-flash"})
 check(code == 200 and KEY not in text and json.loads(text)["ai"]["tail"] == "WXYZ", "改设置的接口也只回末 4 位")
 server.api_settings_ai({"clear": True})
@@ -1455,7 +1468,7 @@ with patch.object(server.platforms, "_xhs_command", side_effect=[{"status": "rea
 check(server.platforms.xhs_comments({"item": iid})["rows"][0]["text"] == "怎么做？"
       and len(server.xhs_audience("xhs-test")[1]) == 1 and iid not in server.analyze(), "两个平台的评论与分析样本独立")
 p, err = server.an_params("mine", {"platform": "xiaohongshu", "local_only": True})
-with patch.object(server, "ai_key", side_effect=AssertionError("本机统计不应读取 AI 凭据")):
+with patch.object(server.deepseek, "key", side_effect=AssertionError("本机统计不应读取 AI 凭据")):
     t = server.Task(-1, "mine", p)
     with patch.object(t, "at"), patch.object(t, "ai", side_effect=AssertionError("本机统计不应调用 AI")):
         _title, key, blocks, _ = server.run_mine(t)

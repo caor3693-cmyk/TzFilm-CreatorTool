@@ -8,6 +8,7 @@ PROJECT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.
 sys.dont_write_bytecode = True
 sys.path.insert(0, PROJECT)
 import server  # noqa: E402
+import urllib.request
 
 OK = 0
 TRIPS = []       # 不该发生的事：真跑 CLI、起子进程、调 DeepSeek、连外网
@@ -34,7 +35,7 @@ def trip(name):
 real_popen, real_sub_run = subprocess.Popen, subprocess.run
 server.GATE.run = trip("GATE.run（调抖音 CLI 的唯一入口）")
 subprocess.run = trip("subprocess.run（起子进程）")
-server.urllib.request.urlopen = trip("urlopen（往外发请求）")
+urllib.request.urlopen = trip("urlopen（往外发请求）")
 server.http.client.HTTPSConnection = trip("HTTPSConnection（往外发请求）")
 real_connect = socket.socket.connect
 
@@ -137,19 +138,19 @@ server.DEMO_VERIFY = 0.05
 t0 = time.time()
 path = server.demo_boot(tmp)
 check(server.DEMO is True and path == tmp and server.DATA_DIR == tmp and server.DB_PATH == os.path.join(tmp, "dashboard.db")
-      and server.secrets_path().startswith(tmp), "进了演示模式：数据库和 key 文件的位置都换到了临时文件夹")
+      and str(server.deepseek._secrets_path()).startswith(tmp), "进了演示模式：数据库和 key 文件的位置都换到了临时文件夹")
 check(DB_OPENED == [os.path.realpath(server.DB_PATH)] and not any(p.startswith(REAL_DATA + os.sep) for p in DB_OPENED),
       "整个过程只打开过临时文件夹里的那一个数据库，没碰 data/")
 check(not TRIPS and time.time() - t0 < 10, "写入虚构数据的过程中：没调 CLI、没起子进程、没调 DeepSeek、没连外网")
 check(server.run_cli(["auth", "status"], 5)["error"]["code"] == "DEMO_MODE" and server.http_location("v.douyin.com", "/x/") == ""
-      and server.ai_chat([{"role": "user", "content": "x"}], 8)[0] is None and "演示模式" in server.ai_chat([{"role": "user", "content": "x"}], 8)[1]
+      and server.deepseek.chat([{"role": "user", "content": "x"}], 8)[0] is None and "演示模式" in server.deepseek.chat([{"role": "user", "content": "x"}], 8)[1]
       and not TRIPS, "最后一道闸：就算有地方漏了，run_cli / 短链接解析 / ai_chat 在演示模式下也直接返回，不出门")
 try:
-    server.deepseek_post({}, "k")
+    server.deepseek._post({}, "k")
     blocked = False
 except RuntimeError:
     blocked = True
-check(blocked and server.ai_key() == (server.DEMO_KEY, "demo") and "9999" not in json.dumps(server.ai_public()) and not TRIPS,
+check(blocked and server.deepseek.key() == (server.DEMO_KEY, "demo") and "9999" not in json.dumps(server.deepseek.public_settings()) and not TRIPS,
       "DeepSeek：发请求的函数直接拒绝；环境变量里的真 key 不读，末 4 位也不会露出来")
 
 # ------------------------------------------------------------------ 2. 读接口
@@ -199,7 +200,7 @@ check(av["ts"] and set(av["biz"]) == {"comment", "format"} and av["external"] ==
       "AI 分身：三个场景两开一关，有人设、有音色状态")
 cfg = server.api_settings({})
 check(cfg["settings"]["positioning"] and cfg["settings"]["brands"] == ["品牌A", "品牌B"] and cfg["ai"]["configured"] and cfg["ai"]["source"] == "demo"
-      and cfg["ai"]["tail"] == server.DEMO_KEY[-4:] and not os.path.exists(server.secrets_path()), "设置：有定位、两个虚构的合作品牌；key 显示成「已设置」但并没有任何 key 文件")
+      and cfg["ai"]["tail"] == server.DEMO_KEY[-4:] and not os.path.exists(server.deepseek._secrets_path()), "设置：有定位、两个虚构的合作品牌；key 显示成「已设置」但并没有任何 key 文件")
 su = server.api_setup({})
 check(su["steps"] == {"cli": True, "login": True, "key": True, "positioning": True} and su["done"] is True and su["demo"] is True and not TRIPS,
       "首次配置四步都算完成（没有去找 CLI）")
@@ -290,7 +291,7 @@ check(rf == {"ok": True, "demo": True} and w1["stored"] == n0 + 1 and w1["total"
       "「重新拉评论」：不调 CLI，当场来一条虚构的新评论；没有往真的刷新队列里塞任何东西")
 blocked = [server.api_auth_begin({}), server.api_auth_complete({}), server.api_voice_preview({}), server.api_settings_ai({"key": "sk-" + "a" * 30}),
            server.api_settings_ai({"clear": True}), server.api_settings_ai_test({})]
-check(all(c == 409 and d["demo"] is True and d["message"].startswith("演示模式：") for c, d in blocked) and not os.path.exists(server.secrets_path()) and not TRIPS,
+check(all(c == 409 and d["demo"] is True and d["message"].startswith("演示模式：") for c, d in blocked) and not os.path.exists(server.deepseek._secrets_path()) and not TRIPS,
       "扫码登录、试听音色、存 key、清 key、测试连接：都回一句「演示模式：……」，什么都没做，key 也没落盘")
 check(server.api_settings_save({"positioning": "改一下定位"})["settings"]["positioning"] == "改一下定位" and server.api_label({"item": item, "label": "换个名字"})["ok"]
       and server.api_snippet({"text": "演示里加一条常用回复"})["ok"] and server.api_followup({"cid": target["cid"], "item": item})["ok"],
@@ -383,7 +384,7 @@ check(isinstance(first, ast.If) and ast.get_source_segment(src, first.test) == "
       and "GATE" not in ast.get_source_segment(src, fn["demo_reply"]) and "run_cli" not in ast.get_source_segment(src, fn["demo_reply"]),
       "回复的三层保护原样都在；演示模式只是在它最前面多了一道判断，演示那条路里根本没有调 CLI 的代码")
 demo_fns = "".join(ast.get_source_segment(src, n) for name, n in fn.items() if name.startswith("demo_"))
-check(not any(k in demo_fns for k in ("GATE.", "run_cli(", "subprocess.", "urlopen", "deepseek_post(", "ai_chat(", "http.client", "socket."))
+check(not any(k in demo_fns for k in ("GATE.", "run_cli(", "subprocess.", "urlopen", "deepseek._post(", "deepseek.chat(", "http.client", "socket."))
       and ast.get_source_segment(src, fn["main"]).count("target=poller") == 1 and "else:" in ast.get_source_segment(src, fn["main"]),
       "演示模式的代码里没有任何调 CLI、起子进程、发请求的写法；演示时也不启动真的后台刷新")
 
@@ -482,7 +483,7 @@ calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
 opens = [c for c in calls if (isinstance(c.func, ast.Name) and c.func.id == "open")
          or (isinstance(c.func, ast.Attribute) and c.func.attr == "fdopen")]
 ok_open = lambda c: any(k.arg == "encoding" for k in c.keywords) or any(isinstance(a, ast.Constant) and isinstance(a.value, str) and "b" in a.value for a in c.args[1:2])  # noqa: E731
-for filename in ("dashboard_http.py", "platform_bridge.py"):
+for filename in ("dashboard_http.py", "deepseek_client.py", "platform_bridge.py"):
     other = ast.parse(open(os.path.join(PROJECT, filename), encoding="utf-8").read())
     opens.extend(node for node in ast.walk(other) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Name) and node.func.id == "open")
