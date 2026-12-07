@@ -1020,10 +1020,10 @@ LINKS_OK = ("https://www.iesdouyin.com/share/video/", "https://lf3-cdn-tos.draft
             "https://mp.weixin.qq.com/", "https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk",
             "https://v.douyin.com/", "https://platform.deepseek.com/", "https://github.com/TradingAi666/TzFilm-CreatorTool")
 check(all(u.startswith(LINKS_OK) for u in _re.findall(r"https?://[^\s'\"`)<]+", html)) and html.count('<link rel="stylesheet" href="/static/style.css">') == 1
-      and html.count('<link rel="stylesheet"') == 1 and html.count("<script src=\"/static/") == 3 and html.count('<script type="module" src="/static/motion.js"></script>') == 1
-      and html.count("<script") == 4 and "<script>" not in html and "<style" not in html and " style=" not in html.split("<body")[0],
-      "首页只加载本机的 1 份样式和 4 个脚本（3 个普通脚本 + 1 个动效模块），出现的外部地址只有输入框里的示例链接")
-STATIC_FILES = ("app.js", "analysis.js", "mask.js", "motion.js", "world.js", "style.css")
+      and html.count('<link rel="stylesheet"') == 1 and _re.findall(r'<script src="/static/([^"]+)"></script>', html) == ["mask.js", "platforms.js", "app.js", "analysis.js"] and html.count('<script type="module" src="/static/motion.js"></script>') == 1
+      and html.count("<script") == 5 and "<script>" not in html and "<style" not in html and " style=" not in html.split("<body")[0],
+      "首页只加载本机的 1 份样式和 5 个脚本（4 个普通脚本 + 1 个动效模块），出现的外部地址只有输入框里的示例链接")
+STATIC_FILES = ("app.js", "platforms.js", "analysis.js", "mask.js", "motion.js", "world.js", "style.css")
 for p in tuple("/static/" + n for n in STATIC_FILES) + ("/static/favicon.svg", "/static/collector.html"):
     check(http(p)[0] == 200, f"{p} 能取到")
 for name in STATIC_FILES:
@@ -1247,7 +1247,7 @@ console.log(JSON.stringify({
 appjs = open(os.path.join(PROJECT, "static", "app.js"), encoding="utf-8").read()
 anjs = open(os.path.join(PROJECT, "static", "analysis.js"), encoding="utf-8").read()
 check("esc(c.nick)" not in appjs and "esc(c.nick)" not in anjs and "esc(f.nick" not in appjs and "esc(s.nick" not in appjs
-      and appjs.count("nk(") >= 7 and "nk(c.nick)" in anjs, "页面上每一处显示评论者昵称的地方都过了打码函数")
+      and appjs.count("nk(") + front["platforms.js"].count("nk(") >= 7 and "nk(c.nick)" in anjs and "esc(nk(r.nick))" in front["platforms.js"] and "esc(tx(r.text))" in front["platforms.js"], "页面上每一处显示评论者昵称的地方都过了打码函数")
 check("safeUrl(c.avatar)" not in appjs and "recAv(c.avatar)" in appjs and "avatar" not in anjs, "评论者头像都走录屏占位；评论区分析里本来就不存头像")
 check(server.api_comments({"item": "100"})["comments"][0]["nick"] and "用户·" not in json.dumps(server.api_comments({"item": "100"}), ensure_ascii=False),
       "打码只在浏览器显示层做：接口返回的还是原始昵称")

@@ -86,7 +86,7 @@ const AN = (() => {
     if (pages.includes(TAB)) TAB === 'brief' ? renderBrief() : renderKind(TAB, true);
     if (r.live.length) ST.timer = setTimeout(track, 1500);
   }
-  const sameScope = (t, kind) => t.kind === kind && (kind !== 'mine' || (t.params?.platform === 'xiaohongshu') === xhsActive());
+  const sameScope = (t, kind) => t.kind === kind && (kind !== 'mine' || (t.params?.platform === 'xiaohongshu') === platformViews.xhsActive());
   function taskHtml(kind) {
     const t = ST.live.find((x) => sameScope(x, kind));
     if (t) {
@@ -113,7 +113,7 @@ const AN = (() => {
 
   /* ---------- 四个分析页：上面发起，下面看报告 ---------- */
   async function loadReports(kind) {
-    const scope = kind === 'mine' && xhsActive() ? 'xiaohongshu' : 'douyin';
+    const scope = kind === 'mine' && platformViews.xhsActive() ? 'xiaohongshu' : 'douyin';
     if (kind === 'mine' && ST.mineScope !== scope) {
       ST.mineScope = scope; ST.rid.mine = null; ST.rep.mine = null; ST.reports.mine = [];
     }
@@ -149,7 +149,7 @@ const AN = (() => {
       return `<label class="grow">对标视频（粘贴别人视频的抖音链接或视频 ID，几条就用空格隔开；也可以在下面从选题库里点）<input type="text" class="field" name="links" maxlength="1500" placeholder="https://www.douyin.com/video/7000…" autocomplete="off"></label>
         ${go}`;
     }
-    if (kind === 'mine' && xhsActive()) return '<label class="grow">分析方式<select name="xhs-mode"><option value="local">本机统计</option><option value="deepseek">本机统计 + DeepSeek 归纳</option></select></label>' + go;
+    if (kind === 'mine' && platformViews.xhsActive()) return '<label class="grow">分析方式<select name="xhs-mode"><option value="local">本机统计</option><option value="deepseek">本机统计 + DeepSeek 归纳</option></select></label>' + go;
     if (kind === 'mine') return `<div class="grow an-ready">不用填东西，直接点右边的按钮。</div>${go}`;
     const basket = (ST.settings && ST.settings.settings.basket) || [];
     return `<div class="grow"><div class="label">现在抽样的大类</div><div class="an-picks">${basket.map((k) => `<span class="chip">${esc(k)}</span>`).join('')}<button type="button" class="chip add" data-act="settings">改关键词</button></div></div>
@@ -165,7 +165,7 @@ const AN = (() => {
     if (!keepForm || !$('.an-form', el)) {
       el.innerHTML = `<div class="an-top">
           <div class="an-launch">
-            <p class="an-lede">${esc(kind === 'mine' && xhsActive() ? '根据小红书笔记的评论和作者回复，整理观众画像、常见问题和选题建议。' : KIND[kind].lede)}</p>
+            <p class="an-lede">${esc(kind === 'mine' && platformViews.xhsActive() ? '根据小红书笔记的评论和作者回复，整理观众画像、常见问题和选题建议。' : KIND[kind].lede)}</p>
             <form class="an-form" data-kind="${kind}">${formHtml(kind)}</form>
             <div class="an-picks" id="an-picks-${kind}"></div>
             <div id="an-task-${kind}"></div>
@@ -500,7 +500,7 @@ const AN = (() => {
     if (!form) return;
     e.preventDefault();
     const params = paramsOf(form);
-    if (form.dataset.kind === 'mine' && xhsActive()) {
+    if (form.dataset.kind === 'mine' && platformViews.xhsActive()) {
       params.platform = 'xiaohongshu'; params.local_only = form.elements['xhs-mode'].value === 'local';
     }
     launch(form.dataset.kind, params);
@@ -575,7 +575,7 @@ const AN = (() => {
       const item = rep.blocks.find((b) => b.t === 'faq').items[Number(faq.dataset.faq)];
       if (a === 'copy-draft') { try { await navigator.clipboard.writeText(item.draft); toast('草稿已复制'); } catch (_) { toast('复制失败，手动选中复制吧', 'bad'); } }
       if (a === 'use-draft') {
-        if (rep.params?.platform === 'xiaohongshu') gotoXhsComment(item.item_id, item.cid, item.draft);
+        if (rep.params?.platform === 'xiaohongshu') platformViews.gotoXhsComment(item.item_id, item.cid, item.draft);
         else { PREFILL = item.draft; gotoComment(item.item_id, item.cid, true); }
         toast('草稿已带进回复框，请核对后再发。');
       }
@@ -724,7 +724,7 @@ const AN = (() => {
   function show(t) {
     if (t === 'brief') { renderBrief(); track(); if (!ST.setup) setup(); return; }
     if (!ST.settings) api('/api/settings').then((r) => { ST.settings = r; if (TAB === 'pulse') renderKind('pulse'); }).catch(() => {});
-    if (t === 'mine' && ST.mineScope !== (xhsActive() ? 'xiaohongshu' : 'douyin')) {
+    if (t === 'mine' && ST.mineScope !== (platformViews.xhsActive() ? 'xiaohongshu' : 'douyin')) {
       ST.rep.mine = null; ST.reports.mine = []; renderKind(t, false);
     } else renderKind(t, true);
     loadReports(t);
