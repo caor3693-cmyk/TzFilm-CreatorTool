@@ -1533,4 +1533,18 @@ with patch.object(wx, "connection", return_value=("wx-fixture", "test")), \
     read_platform = server.GET_ROUTES["/api/opencli"]
     read_platform({"platform": "weixin", "overview": "1"})
     check(read_platform({"platform": "weixin"})["overview"] == overview, "单独同步草稿时保留公众号指标")
+# Exercise the normal startup wiring with an already configured OpenCLI profile.
+with patch.object(sys, "argv", ["server.py", "--open-platforms"]), \
+        patch.object(server, "port_in_use", return_value=False), \
+        patch.object(server, "create_http_server") as transport, \
+        patch.object(server, "db_init"), patch.object(server.analysis_jobs, "start"), \
+        patch.object(server, "load_cli_version") as official_cli, \
+        patch.object(server.threading, "Thread") as thread:
+    server.main()
+    served = transport.return_value.serve_forever.call_count == 1
+    background = [call.kwargs for call in thread.call_args_list]
+    check(served and not official_cli.called and background[0]["target"] is server.poller
+          and background[1]["args"][0].endswith("#platforms"),
+          "正式启动复用已选 OpenCLI 浏览器，并按启动参数打开平台接入页")
+
 print(f"\n全部通过：{OK} 项检查，假 CLI 被调用 {len(CALLS)} 次，真 CLI 0 次。")

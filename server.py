@@ -4114,12 +4114,12 @@ def open_dashboard(url):
 def main():
     global PORT
     safe_console()
-    platforms = "--open-platforms" in sys.argv
-    want_open, demo = platforms or "--open" in sys.argv, "--demo" in sys.argv
+    open_platforms = "--open-platforms" in sys.argv
+    want_open, demo = open_platforms or "--open" in sys.argv, "--demo" in sys.argv
     if demo and "DY_DASH_PORT" not in os.environ:
         PORT = DEMO_PORT
     url = f"http://{HOST}:{PORT}/"
-    open_url = url + "#platforms" if platforms else url
+    open_url = url + "#platforms" if open_platforms else url
 
     def already():
         if want_open and open_dashboard(open_url):
