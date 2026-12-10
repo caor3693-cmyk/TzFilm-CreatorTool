@@ -309,7 +309,7 @@ a1, a2 = server.api_analysis_ai({"id": "2000000000000000007"}), server.api_analy
 check(a1["cached"] is False and a1["demo"] is True and a1["ai"]["model"] == server.DEMO_MODEL and a2["cached"] is True and server.api_analysis_ai({"id": "1"})[0] == 400
       and not TRIPS, "「AI 总结」：不调 DeepSeek，给一份拼出来的示例，第二次直接用存下的")
 est = server.api_an_estimate({"kind": "radar", "params": {"keywords": "随便一个赛道", "days": 1, "n": 60}})
-check(est["demo"] is True and est["params"] == server.DEMO_PARAMS["radar"] and est["estimate"]["notes"][0] == server.DEMO_EST_NOTE and est["estimate"]["cli"] == 0
+check(est["demo"] is True and est["params"] == server.demo_samples.PARAMS["radar"] and est["estimate"]["notes"][0] == server.DEMO_EST_NOTE and est["estimate"]["cli"] == 0
       and server.api_an_estimate({"kind": "radar", "params": {"keywords": ""}})[0] == 400, "估算：第一条说明就写清楚演示里不管填什么都是预置数据、不花钱")
 check(server.api_an_start({"kind": "radar", "params": {"keywords": "x"}})[0] == 400, "开始分析：没确认过估算照样不让开始")
 before = {k: len(v) for k, v in reps.items()}
@@ -328,7 +328,7 @@ check(all(r["state"] == "done" and r["cli_calls"] == 0 and r["ai_calls"] >= 1 an
       and all(after_n[k] == before[k] + 1 for k in before) and not TRIPS,
       "点「开始分析」：四种都能跑完、各多出一份报告；抖音接口 0 次，「AI」那几步用的是预置结果，没调 DeepSeek")
 new = server.api_an_report({"id": rows["radar"]["report_id"]})
-check(new["title"] == full["radar"]["title"] and new["params"] == server.DEMO_PARAMS["radar"] and new["models"] == server.DEMO_MODEL
+check(new["title"] == full["radar"]["title"] and new["params"] == server.demo_samples.PARAMS["radar"] and new["models"] == server.DEMO_MODEL
       and new["blocks"][-1]["text"] == server.DEMO_NOTE and [b["t"] for b in new["blocks"]] == [b["t"] for b in full["radar"]["blocks"]],
       "新跑出来的报告和预置的是同一套虚构内容（不管填了什么关键词），末尾同样写明是虚构的")
 server.DEMO_STEP = 0.3

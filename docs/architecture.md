@@ -29,6 +29,7 @@ flowchart TD
   Motion["motion.js → world.js · 大屏和动效"] --> App
   App --> HTTP["dashboard_http.py · 本机 HTTP"]
   HTTP -->|"调用注册的路由"| Server["server.py · 工作流和运行入口"]
+  Server --> Demo["demo_samples.py · 虚构内容生成"]
   Server --> Accounts["platform_accounts.py · 账号和快照"]
   Server --> Snapshots["comment_snapshots.py · 作品评论快照"]
   Snapshots --> Store
@@ -81,6 +82,7 @@ flowchart TD
 | `audience_metrics.py` | 从已读出的样本计算粉丝日增、小红书观众和看板字段 | 看板、我的观众 |
 | `comment_analysis.py` | 主题关键词编译、评论标签、常客识别、热词和公开字段裁剪 | 评论区、关心点、平台观众分析、视频快照 |
 | `server.py` | 启动装配、本机路由表、轮询、抖音官方 CLI、搜索和评论区采集、四类分析工作流、演示数据 | 启动脚本及本机 HTTP 服务 |
+| `demo_samples.py` | 虚构作品、搜索结果、评论、粉丝序列、示例报告内容 | 演示初始化、模拟器与演示报告；生成器不接入存储和平台 |
 | `dashboard_http.py` | 回环 HTTP、静态资源、令牌和请求来源校验、JSON 与上传流分发 | 启动入口 |
 | `idea_library.py` | 跨平台收藏、备注、500 条容量、搜索历史、文字稿联表与导出 | 首页、搜索、选题列表与导出、评论区元数据、演示 |
 | `work_references.py` | 作品编号与链接规整 | 平台研究、缓存、收藏、服务入口 |

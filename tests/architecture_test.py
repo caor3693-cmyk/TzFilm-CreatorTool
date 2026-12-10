@@ -44,6 +44,7 @@ class ArchitectureTest(unittest.TestCase):
 
     def test_domain_and_http_do_not_import_platform_or_database_adapters(self):
         io_modules = {"ctypes", "http", "os", "pathlib", "socket", "sqlite3", "subprocess", "urllib"}
+        self.assertFalse(imports(MODULES["demo_samples"]) & (io_modules | (MODULES.keys() - {"input_values"})))
         comment_imports = imports(MODULES["comment_analysis"])
         self.assertFalse(comment_imports & (io_modules | MODULES.keys()))
         self.assertEqual(imports(MODULES["audience_metrics"]) & MODULES.keys(), {"comment_analysis", "input_values"})
