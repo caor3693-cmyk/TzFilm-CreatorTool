@@ -35,6 +35,8 @@ flowchart TD
   Snapshots --> Store
   Snapshots --> Result["douyin_result.py · 官方 CLI 响应"]
   Server --> Result
+  Server --> Discussion["video_discussion.py · 作品评论选样与统计"]
+  Discussion --> Comment
   Server --> Audience["audience_metrics.py · 粉丝与小红书观众统计"]
   Audience --> Comment
   Server --> Comment["comment_analysis.py · 评论统计"]
@@ -78,6 +80,7 @@ flowchart TD
 | `platform_bridge.py` | OpenCLI 启动参数、后台专窗、返回格式、投稿校验与回执 | 平台账号模块、媒体上传、抖音浏览器采集 |
 | `xhs_research.py` | 小红书公开笔记标识、搜索筛选、正文与可见评论的字段转换 | 搜索、选题、报告 |
 | `weixin_drafts.py` | 公众号 API 调用、草稿和指标投影、凭据读取及 Windows 加密保存 | 平台账号模块 |
+| `video_discussion.py` | 公开作品评论的过滤、排序、通用及自定义主题、用量统计和公开结果 | 评论详情、AI 输入、雷达、对标、演示 |
 | `comment_snapshots.py` | 抖音评论翻页、去重及进度，作品评论快照和关联 AI 总结的原子裁剪 | 单条分析、对标报告、演示数据 |
 | `audience_metrics.py` | 从已读出的样本计算粉丝日增、小红书观众和看板字段 | 看板、我的观众 |
 | `comment_analysis.py` | 主题关键词编译、评论标签、常客识别、热词和公开字段裁剪 | 评论区、关心点、平台观众分析、视频快照 |
