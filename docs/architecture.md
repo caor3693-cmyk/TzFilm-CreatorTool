@@ -120,6 +120,7 @@ flowchart TD
 ## 验证入口
 
 ```sh
+node --test tests/report_views_test.mjs
 python3 -I tests/architecture_test.py
 python3 -I tests/xhs_research_test.py
 python3 -I tests/offline_test.py .
