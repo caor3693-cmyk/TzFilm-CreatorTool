@@ -1,0 +1,65 @@
+"""Platform routing and report isolation with an isolated database and no external writes."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server
+import xhs_research
+
+
+class XiaohongshuWorkspace(unittest.TestCase):
+    def test_account_research_and_platform_isolation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            server.DATA_DIR = folder
+            server.DB_PATH = str(Path(folder) / "dashboard.db")
+            server.db_init()
+            profile = "sample-browser"
+            key = "abc123" * 4
+            link = f"https://www.xiaohongshu.com/explore/{key}?xsec_token=example"
+            def external(selected, action, *args):
+                self.assertEqual(selected, profile)
+                if action == "search":
+                    return [{"title": "考研数学复盘", "author": "样本", "likes": "1.2万", "url": link}]
+                if action == "note":
+                    return [{"field": "title", "value": "考研数学复盘"}, {"field": "content", "value": "复盘方法"}]
+                self.assertEqual(action, "comments")
+                return [{"text": "怎么复盘？", "author": "读者", "likes": "1"}]
+            with patch.object(xhs_research, "read", side_effect=external), patch.object(server, "analysis_cli", side_effect=AssertionError("串到抖音")), patch.object(server.platforms, "preferred_profile", return_value=profile):
+                for kind, fields in (("radar", {"keywords": "考研", "n": 10}), ("pulse", {}), ("bench", {"vids": [link]})):
+                    estimate = server.api_an_estimate({"kind": kind, "params": {"platform": "xiaohongshu", "local_only": True, **fields}})
+                    params, error = server.an_params(kind, estimate["params"])
+                    self.assertIsNone(error)
+                    task = server.Task(-1, kind, params)
+                    title, report_key, blocks, videos = server.run_analysis_report(task)
+                    self.assertIn("xhs-" + key, videos)
+                    self.assertTrue(report_key.startswith("小红书:"))
+                    self.assertEqual(task.ai_calls, 0)
+                    server.analysis_jobs._insert_report(task, (title, report_key, blocks, videos))
+                    self.assertEqual(len(server.api_an_reports({"kind": kind, "platform": "xiaohongshu"})["reports"]), 1)
+                    self.assertFalse(server.api_an_reports({"kind": kind})["reports"])
+                item = server.api_search({"platform": "xiaohongshu", "q": "考研", "kind": "all"})["items"][0]
+                self.assertEqual(item["likes"], 12000)
+                self.assertTrue(server.api_idea({"add": item})["ok"])
+                self.assertEqual(len(server.api_ideas({"platform": "xiaohongshu"})["ideas"]), 1)
+                self.assertFalse(server.api_ideas({})["ideas"])
+                self.assertIsNone(xhs_research.note_key("https://example.com/explore/" + key))
+                self.assertEqual(server.api_ideas_export({"platform": "xiaohongshu"})["n"], 1)
+                server.platforms._save_browser_snapshot(profile, "xiaohongshu", {"account": {"id": "creator", "name": "考研博主", "followers": 88}, "items": [{"id": key, "title": "数学复盘", "comments": "1"}]})
+                row = {"cid": "reader-q", "nick": "读者", "text": "数学该怎么复盘？", "uid": "reader", "digg": 1, "is_me": False, "parent": "", "first_seen": 90}
+                server.db.set(f"xhs:comments:{profile}:{key}", {"synced_at": 100, "rows": [row], "total": 1})
+                self.assertTrue(server.platforms.follow_xhs({"item": key, "cid": row["cid"], "on": True})["ok"])
+                board = server.xhs_board({})
+                self.assertEqual(board["followers"]["current"], 88)
+                self.assertEqual(board["followers"]["series"][-1][1], 88)
+                self.assertEqual(board["new_comments"], board["followups"])
+                self.assertEqual(board["questions"][0]["cid"], row["cid"])
+                self.assertTrue(server.platforms.mark_xhs_seen({"item": key})["ok"])
+                self.assertEqual(server.xhs_board({})["new_comments"], [])
+                server.db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

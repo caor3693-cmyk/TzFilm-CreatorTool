@@ -131,6 +131,15 @@ def command(args, *, timeout=75, write=False, platform=None, local_metrics=False
                        "当前搜索页未提供所选筛选条件。", "抖音没有显示所选筛选条件。", "未确认抖音已按所选条件更新结果。"):
             if reason in detail:
                 raise BridgeError(422, reason)
+    if platform == "xiaohongshu" and "xiaohongshu" in args:
+        if code == "AUTH_REQUIRED" or "login_wall" in detail:
+            raise BridgeError(401, "请在采集浏览器登录小红书网页版 www.xiaohongshu.com，再返回看台重试。")
+        if code == "SECURITY_BLOCK" or "security_block" in detail:
+            raise BridgeError(429, "小红书要求在网页版验证，请完成后再试。")
+        if code == "EMPTY_RESULT":
+            return []
+        if "filter" in detail.lower():
+            raise BridgeError(422, "小红书搜索未能应用所选筛选条件，请稍后重试。")
     if "tzfilm-xiaohongshu" in args:
         for reason in ("请在 Edge 登录小红书网页版。", "当前账号的笔记页未找到这条笔记。", "小红书要求验证登录或访问状态。",
                        "小红书评论页尚未读到末尾。", "回复框没有显示指定收件人。", "小红书没有打开指定笔记。"):

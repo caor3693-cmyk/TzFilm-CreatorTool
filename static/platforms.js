@@ -22,10 +22,19 @@ function createPlatformViews({
   let boardSite = new URLSearchParams(location.search).get('platform') || store.get('board-site', 'douyin');
   if (!Object.hasOwn(PLATFORM_NAMES, boardSite)) boardSite = 'douyin';
   let boardRead = 0;
+  let boardData = null;
+  const followerHero = $('#view-overview .hero');
+  let xhsError = '';
+  async function loadXhsBoard(gen) {
+    const data = await api('/api/xhs/board');
+    if (!xhsActive() || gen !== boardRead) return;
+    boardData = data;
+    window.dispatchEvent(new Event('xhs-board-ready'));
+  }
   const onPlatformBoard = () => tab() === 'brief' || tab() === 'overview';
   const xhsActive = () => boardSite === 'xiaohongshu' && !state()?.demo;
   const fresh = (ts) => Date.now() - (ts || 0) * 1000 < SYNC_INTERVAL;
-  let xhsItem = '', xhsFocus = null, xhsGeneration = 0, xhsTimer;
+  let xhsFilter = 'all', xhsItem = '', xhsFocus = null, xhsGeneration = 0, xhsTimer;
   let hideAsk = store.get('hide-question-card', '1') === '1';
   function renderAskToggle() {
     document.documentElement.toggleAttribute('data-hide-ask', hideAsk && !state()?.demo);
@@ -48,9 +57,11 @@ function createPlatformViews({
 
   function selectBoardPlatform() {
     renderAskToggle();
+    const destination = xhsActive() && tab() === 'overview' ? $('#board-other') : $('#view-overview');
+    if (followerHero.parentElement !== destination) destination.prepend(followerHero);
     clearTimeout(xhsTimer);
     ++xhsGeneration;
-    const context = tab() === 'comments' || tab() === 'mine';
+    const context = !onPlatformBoard() && tab() !== 'platforms';
     const active = (onPlatformBoard() || context) && !state()?.demo;
     $('#board-platforms [data-site="weixin"]').hidden = context;
     const xcomments = tab() === 'comments' && xhsActive();
@@ -60,8 +71,9 @@ function createPlatformViews({
     if (xcomments) loadXhsComments();
     $('#board-platforms').hidden = !active;
     const other = active && onPlatformBoard() && boardSite !== 'douyin';
-    document.documentElement.toggleAttribute('data-board-other', other);
-    $('#board-other').hidden = !other;
+    document.documentElement.toggleAttribute('data-board-other', other && !(xhsActive() && tab() === 'brief'));
+    document.documentElement.toggleAttribute('data-xhs', xhsActive());
+    $('#board-other').hidden = !other || (xhsActive() && tab() === 'brief');
     $$('#board-platforms button').forEach((button) => {
       const on = button.dataset.site === (context && boardSite === 'weixin' ? 'douyin' : boardSite);
       button.classList.toggle('on', on);
@@ -69,6 +81,7 @@ function createPlatformViews({
     });
     ++boardRead;
     if (other) loadBoardPlatform();
+    else if (xhsActive() && !boardData) loadXhsBoard(boardRead).catch(error => toast(error.message, 'bad'));
     else if (active && onPlatformBoard()) syncBoardWorks().catch((error) => toast(error.message, 'bad'));
   }
 
@@ -113,13 +126,19 @@ function createPlatformViews({
       if (gen !== boardRead) return;
       const snap = cached.snapshots[site];
       draw(snap);
-      if (!force && snap && fresh(site === 'weixin' ? snap.overview_at : snap.synced_at)) return;
+      if (site === 'xiaohongshu') await loadXhsBoard(gen);
+      if (gen !== boardRead) return;
+      if (!force && snap && (site !== 'xiaohongshu' || snap.account) && fresh(site === 'weixin' ? snap.overview_at : snap.synced_at)) return;
       const query = new URLSearchParams({ platform: site });
       if (site === 'weixin') query.set('overview', '1');
       if (site !== 'weixin') query.set('profile', cached.profile || await connectedPlatformProfile());
       draw(await api('/api/opencli?' + query));
+      if (site === 'xiaohongshu' && gen === boardRead) { xhsError = ''; await loadXhsBoard(gen); }
     } catch (error) {
-      if (gen === boardRead) status.textContent = (list.childElementCount ? status.textContent + ' · ' : '') + error.message;
+      if (gen === boardRead) {
+        status.textContent = (list.childElementCount ? status.textContent + ' · ' : '') + error.message;
+        if (site === 'xiaohongshu') { xhsError = error.message; window.dispatchEvent(new Event('xhs-board-ready')); }
+      }
     }
   }
 
@@ -129,12 +148,16 @@ function createPlatformViews({
     setBoardSite(button.dataset.site);
     const url = new URL(location.href);
     if (url.searchParams.has('platform')) { url.searchParams.set('platform', boardSite); history.replaceState(null, '', url); }
-    if (tab() === 'comments' || tab() === 'mine') showTab(tab());
-    else selectBoardPlatform();
+    showTab(tab());
   });
 
   function setBoardSite(site) {
+    const previous = boardSite;
     boardSite = site;
+    if (site !== previous) {
+      boardData = null; xhsError = ''; xhsItem = ''; xhsFocus = null;
+      document.dispatchEvent(new CustomEvent('creator-platform', {detail: site}));
+    }
     store.set('board-site', site);
   }
 
@@ -143,16 +166,30 @@ function createPlatformViews({
   }
 
   function gotoXhsComment(item, cid, draft) {
+    xhsFilter = 'all';
     xhsItem = item || '';
-    xhsFocus = cid ? {cid, draft: draft || ''} : null;
+    xhsFocus = cid ? {cid, draft} : null;
     setBoardSite('xiaohongshu');
-    switchTab('comments');
+    if (tab() === 'comments') loadXhsComments(); else switchTab('comments');
   }
   $('#main').addEventListener('click', ev => {
     const btn = ev.target.closest('[data-xgo],[data-xnote]');
     if (btn?.dataset.xnote) gotoXhsComment(btn.dataset.xnote);
     else if (btn?.dataset.xgo) switchTab(btn.dataset.xgo);
   });
+  function gotoXhsFilter(filter) {
+    xhsFilter = filter; xhsFocus = null;
+    if (tab() === 'comments') loadXhsComments(); else switchTab('comments');
+  }
+  $('#xhs-comment-filter').onclick = ev => {
+    const btn = ev.target.closest('[data-filter]');
+    if (btn) gotoXhsFilter(btn.dataset.filter);
+  };
+  $('#xhs-seen').onclick = async () => {
+    if (!xhsItem) return;
+    try { await api('/api/xhs/seen', {item:xhsItem}); toast('本篇已同步评论已标为已读'); await loadXhsComments(); }
+    catch (error) { toast(error.message, 'bad'); }
+  };
   $('#xhs-note').onchange = ev => { xhsItem = ev.target.value; xhsFocus = null; loadXhsComments(); };
   $('#xhs-sync').onclick = async () => {
     try { await api('/api/xhs/sync', {}); loadXhsComments(); } catch (err) { toast(err.message, 'bad'); }
@@ -197,6 +234,24 @@ function createPlatformViews({
     const gen = ++xhsGeneration, valid = () => gen === xhsGeneration && tab() === 'comments' && xhsActive();
     clearTimeout(xhsTimer);
     try {
+      for (const button of $$('#xhs-comment-filter [data-filter]')) {
+        button.classList.toggle('on', button.dataset.filter === xhsFilter);
+        button.setAttribute('aria-pressed', String(button.dataset.filter === xhsFilter));
+      }
+      const aggregate = xhsFilter !== 'all';
+      $('#xhs-note').closest('label').hidden = aggregate;
+      $('#xhs-seen').hidden = aggregate;
+      if (aggregate) {
+        const summary = await api('/api/xhs/board');
+        if (!valid()) return;
+        const rows = {new:summary.new_comments,unreplied:summary.questions,follow:summary.followups}[xhsFilter] || [];
+        const titles = new Map(summary.works.map(w => [w.item_id,w.label]));
+        $('#xhs-progress').textContent = '全部笔记 · ' + rows.length + ' 条符合筛选';
+        const list = $('#xhs-list');
+        list.innerHTML = rows.map(row => '<button type="button" class="li hist-btn" data-xitem="' + esc(row.item) + '" data-xcid="' + esc(row.cid) + '"><span>' + esc(tx(row.text)) + '</span><small class="dim">' + esc(titles.get(row.item) || '') + '</small></button>').join('') || '<div class="empty">已同步的评论里暂无符合条件的记录。</div>';
+        list.onclick = ev => { const row = ev.target.closest('[data-xitem]'); if (row) { xhsFilter = 'all'; xhsItem = row.dataset.xitem; xhsFocus = {cid:row.dataset.xcid}; loadXhsComments(); } };
+        return;
+      }
       const data = await api('/api/xhs/comments' + (xhsItem ? '?item=' + encodeURIComponent(xhsItem) : ''));
       if (!valid()) return;
       const notes = data.notes, status = data.sync;
@@ -218,15 +273,27 @@ function createPlatformViews({
         list.innerHTML = rows.map(r => '<article class="cmt' + (r.parent ? ' xhs-nested' : '') + '" data-xcid="' + esc(r.cid) + '"><div class="cmt-main"><div class="cmt-meta"><span class="nick">' +
           esc(nk(r.nick)) + '</span><span class="dim">' + esc(r.date) + '</span>' + (r.is_me ? '<span class="tag me">作者</span>' : '') +
           (r.automated ? '<span class="tag">AI 回复</span>' : '') + (r.parent ? '<span class="tag">楼中楼</span>' : '') + '</div><div class="cmt-text">' + esc(tx(r.text)) + '</div>' +
-          (r.is_me ? '' : '<button type="button" class="link" data-xreply>回复</button><div class="composer" hidden></div>') + '</div></article>').join('') ||
+          (r.is_me ? '' : '<button type="button" class="link" data-xreply>回复</button> <button type="button" class="link" data-xfollow aria-pressed="' + Boolean(data.followups?.[r.cid]) + '">' + (data.followups?.[r.cid] ? '已标跟进' : '待跟进') + '</button><div class="composer" hidden></div>') + '</div></article>').join('') ||
           '<div class="empty">' + (note?.synced_at ? '这篇笔记当前没有可见评论。' : '这篇笔记还没有同步评论。') + '</div>';
-        list.onclick = ev => {
+        list.onclick = async ev => {
+          const follow = ev.target.closest('[data-xfollow]');
+          if (follow) {
+            try {
+              await api('/api/xhs/follow', {item:xhsItem, cid:follow.closest('[data-xcid]').dataset.xcid, on:follow.getAttribute('aria-pressed') !== 'true'});
+              loadXhsComments();
+            } catch (error) { toast(error.message, 'bad'); }
+            return;
+          }
           const btn = ev.target.closest('[data-xreply]');
           if (btn) xhsComposer(rows.find(r => r.cid === btn.closest('[data-xcid]').dataset.xcid));
         };
         if (xhsFocus) {
           const target = rows.find(r => r.cid === xhsFocus.cid);
-          if (target && !target.is_me) xhsComposer(target, xhsFocus.draft);
+          if (target) {
+            const card = [...list.querySelectorAll('[data-xcid]')].find(node => node.dataset.xcid === target.cid);
+            card?.scrollIntoView({block:'center'});
+            if (!target.is_me && xhsFocus.draft !== undefined) xhsComposer(target, xhsFocus.draft);
+          }
           xhsFocus = null;
         }
       }
@@ -309,7 +376,7 @@ function createPlatformViews({
       if (/^[0-9]{16,20}$/.test(row.aweme_id)) url = 'https://www.douyin.com/video/' + row.aweme_id;
     } else if (platform === 'xiaohongshu') {
       const number = (value) => typeof value === 'string' ? value : fmtInt(value);
-      meta = [row.date, row.duration, '观看 ' + number(row.views), '点赞 ' + number(row.likes),
+      meta = [row.scheduled ? '定时发布 ' + row.date : row.date, row.duration, '观看 ' + number(row.views), '点赞 ' + number(row.likes),
         '收藏 ' + number(row.collects), '评论 ' + number(row.comments), '分享 ' + number(row.shares)].filter(Boolean).join(' · ');
       const candidate = safeUrl(row.url);
       if (candidate && /^https:\/\/(?:www\.|creator\.)?xiaohongshu\.com\//.test(candidate)) url = candidate;
@@ -608,9 +675,17 @@ function createPlatformViews({
       $('#xhs-sync').click();
       return true;
     }
-    if (!onPlatformBoard()) return false;
+    if (!onPlatformBoard()) {
+      if (!xhsActive()) return false;
+      if (manual) {
+        await loadBoardPlatform(true);
+        showTab(tab());
+      }
+      return true;
+    }
     if (boardSite !== 'douyin') {
       await loadBoardPlatform(true);
+      if (!manual && xhsActive() && !xhsError) await api('/api/xhs/sync', {incremental:true}).catch(error => toast(error.message, 'bad'));
       return true;
     }
     if (!state()?.demo) syncBoardWorks(manual).catch((error) => toast(error.message, 'bad'));
@@ -621,5 +696,5 @@ function createPlatformViews({
     setInterval(() => { if (!document.hidden) refreshPage(); }, SYNC_INTERVAL);
   }
 
-  return { showPage, startAutoRefresh, refreshPage, xhsActive, useDouyinComments, gotoXhsComment };
+  return { showPage, gotoXhsFilter, startAutoRefresh, refreshPage, xhsActive, boardData: () => boardData, boardError: () => xhsError, useDouyinComments, gotoXhsComment };
 }

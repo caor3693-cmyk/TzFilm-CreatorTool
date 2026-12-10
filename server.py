@@ -40,6 +40,7 @@ from urllib.parse import urlparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import platform_bridge
+    import xhs_research
     from dashboard_http import DashboardHTTP, SERVER_VERSION
     from deepseek_client import (
         AI_DEFAULT_DEEP_MODEL, AI_DEFAULT_MODEL, THINKING_TOKEN_ALLOWANCE, DeepSeek, ai_cost, is_priced,
@@ -1179,6 +1180,18 @@ def api_search(qs):
     if (kind not in SEARCH_KINDS or not kw or len(kw) > 50 or sort not in ("0", "1", "2")
             or pt not in ("0", "1", "7", "180") or not cursor.isdigit() or not re.fullmatch(r"[\w.\-]{0,128}", sid)):
         return 400, {"message": "搜索参数不对"}
+    if qs.get("platform") == "xiaohongshu":
+        if DEMO or kind == "users":
+            return 400, {"message": "请选择正式看台的小红书笔记搜索。"}
+        try:
+            items = xhs_research.search(platforms.preferred_profile(), kw, int(pt), 20, sort, kind)
+        except platform_bridge.BridgeError as error:
+            return error.status, error.payload()
+        for item in items:
+            vid_put(item, "")
+        db.execute("INSERT INTO searches(q,kind,sort,period,n,ts) VALUES(?,?,?,?,?,?)",
+                   (kw, "xhs:" + kind, sort, pt, len(items), int(time.time())))
+        return {"items": items, "has_more": False}
     if DEMO:
         return demo_search(kind, kw, sort, pt, cursor)
     args = ["search", kind, f"--keyword={kw}", "--count", "12"]
@@ -1229,6 +1242,12 @@ def api_videotext(qs):
 
 def api_videocomments(qs):
     iid = qs.get("id", "")
+    if xhs_research.NOTE_ID.fullmatch(iid) and not DEMO:
+        try:
+            rows = xhs_research.comments(platforms.preferred_profile(), (vid_get(iid) or {}).get("link"))
+            return {"comments": rows, "total": None}
+        except platform_bridge.BridgeError as error:
+            return error.status, error.payload()
     if not iid.isdigit():
         return 400, {"message": "参数不对"}
     if DEMO:
@@ -1361,9 +1380,13 @@ def api_ideas(_qs):
     ideas = [dict(r) for r in db.query("""SELECT i.vid, i.kind, i.title, i.author, i.likes, i.duration, i.ctime, i.link, i.cover,
                                      i.note, i.keyword, i.ts, t.chars AS text_chars, t.ts AS text_ts
                                    FROM ideas i LEFT JOIN transcripts t ON t.vid=i.vid ORDER BY i.ts DESC, i.id DESC""")]
-    hist = [dict(r) for r in db.query("""SELECT q, kind, sort, period, MAX(ts) AS ts FROM searches
-                                  GROUP BY q, kind ORDER BY ts DESC LIMIT 12""")]
-    analyses = vc_all()
+    xhs = _qs.get("platform") == "xiaohongshu"
+    ideas = [i for i in ideas if (i["kind"] == "xhs") == xhs]
+    hist = [dict(r) for r in db.query("""SELECT q,kind,sort,period,MAX(ts) AS ts FROM searches
+            WHERE (kind LIKE 'xhs:%')=? GROUP BY q,kind ORDER BY ts DESC LIMIT 12""", (int(xhs),))]
+    for row in hist:
+        row["kind"] = row["kind"].removeprefix("xhs:")
+    analyses = [a for a in vc_all() if bool(xhs_research.NOTE_ID.fullmatch(a["vid"])) == xhs]
     by_vid = {a["vid"]: a for a in analyses}
     for it in ideas:   # 分析过评论区的，带一行摘要
         it["analysis"] = by_vid.get(it["vid"])
@@ -1376,18 +1399,19 @@ def api_idea(b):
     add = b.get("add")
     if isinstance(add, dict):
         vid = str(add.get("id") or "")
-        if not vid.isdigit():
+        xhs = bool(xhs_research.NOTE_ID.fullmatch(vid))
+        if not vid.isdigit() and not (xhs and xhs_research.note_key(add.get("link")) == vid):
             return 400, {"message": "这条没法收藏"}
         if db.one("SELECT COUNT(*) AS n FROM ideas")["n"] >= 500:
             return 400, {"message": "选题库最多存 500 条，先清一清"}
         db.execute("""INSERT OR IGNORE INTO ideas(vid, kind, title, author, likes, duration, ctime, link, cover, note, keyword, ts)
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-          (vid, "note" if add.get("kind") == "note" else "video", str(add.get("title") or "")[:300],
+          (vid, "xhs" if xhs else "note" if add.get("kind") == "note" else "video", str(add.get("title") or "")[:300],
            str(add.get("author") or "")[:60], to_int(add.get("likes")), to_int(add.get("duration")),
            to_int(add.get("ctime")), https_only(add.get("link")) or ("" if DEMO else share_link(vid)), https_only(add.get("cover")),
            "", str(b.get("keyword") or "").strip()[:50], int(time.time())))
         return {"ok": True}
-    if not vid.isdigit():
+    if not (vid.isdigit() or xhs_research.NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
     if b.get("remove"):
         db.execute("DELETE FROM ideas WHERE vid=?", (vid,))
@@ -1410,6 +1434,7 @@ def api_ideas_export(_qs):
     """把选题库导出成 Markdown（带上本机已经缓存的文字稿，不会为了导出再去调接口）。"""
     rows = db.query("""SELECT i.*, t.text AS ttext, t.chars AS tchars FROM ideas i LEFT JOIN transcripts t ON t.vid=i.vid
                 ORDER BY i.ts DESC, i.id DESC""")
+    rows = [r for r in rows if (r["kind"] == "xhs") == (_qs.get("platform") == "xiaohongshu")]
     day = lambda ts: time.strftime("%Y-%m-%d", time.localtime(ts)) if ts else "—"  # noqa: E731
     out = [f"# 选题库（{time.strftime('%Y-%m-%d %H:%M')} 导出）", "", f"共 {len(rows)} 条，来自抖音工作台。", ""]
     for n, r in enumerate(rows, 1):
@@ -1438,7 +1463,7 @@ def api_ideas_export(_qs):
 
 def api_searches(b):
     if b.get("clear"):
-        db.execute("DELETE FROM searches")
+        db.execute("DELETE FROM searches WHERE (kind LIKE 'xhs:%')=?", (int(b.get("platform") == "xiaohongshu"),))
         return {"ok": True}
     return 400, {"message": "参数不对"}
 
@@ -1565,7 +1590,7 @@ def vc_fetch(vid, meta):
     job = VC_JOBS[vid]
     cursor, got, seen_ids, total, note = "0", [], set(), None, ""
     try:
-        while len(got) < VC_CAP and job["page"] < VC_CAP // 50:   # 最多翻 6 页，哪怕中间有重复的也不多拉
+        while not xhs_research.NOTE_ID.fullmatch(vid) and len(got) < VC_CAP and job["page"] < VC_CAP // 50:   # 最多翻 6 页，哪怕中间有重复的也不多拉
             job.update(state="running", page=job["page"] + 1)
             d = comment_page(["comment", "list", "--video-id", vid, "--page-size", "50", "--page-token", cursor], user=True)
             if not biz_ok(d):
@@ -1590,6 +1615,9 @@ def vc_fetch(vid, meta):
             if not b.get("has_more") or not cs or nxt == cursor:
                 break
             cursor = nxt
+        if xhs_research.NOTE_ID.fullmatch(vid):
+            got = xhs_research.comments(meta["profile"], meta["link"])
+            note = "小红书网页版可见的一级评论，最多 50 条。"
         got = got[:VC_CAP]
         now = int(time.time())
         db.execute("""INSERT INTO vc_snapshots(vid, ts, total, fetched, title, author, link, likes, note, data)
@@ -1611,14 +1639,27 @@ def api_analysis_start(b):
     if DEMO:
         return demo_vc_start(b)
     vid = str(b.get("id") or "")
+    if not vid and b.get("platform") == "xiaohongshu":
+        link = str(b.get("input") or "")
+        vid = xhs_research.note_key(link)
+        if not vid or not xhs_research.signed_link(link):
+            return 400, {"message": "请复制小红书网页版的完整笔记链接。"}
+        b = {**b, "link": link}
     if not vid:
         vid, err = parse_video_ref(b.get("input"))
         if err:
             return 400, {"message": err}
-    if not VID_RE.fullmatch(vid):
+    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
         return 400, {"message": "作品 ID 不对"}
     snap = vc_latest(vid)
     meta = vc_meta(vid, {k: b.get(k) for k in ("title", "author", "link", "likes")})
+    if xhs_research.NOTE_ID.fullmatch(vid):
+        link = meta.get("link")
+        if xhs_research.note_key(link) != vid:
+            link = (vid_get(vid) or {}).get("link")
+        if not xhs_research.signed_link(link) or xhs_research.note_key(link) != vid:
+            return 400, {"message": "请重新选择含完整链接的小红书笔记。"}
+        meta.update(profile=platforms.preferred_profile(), link=link)
     if snap and not b.get("fresh"):
         if meta["title"] and not snap["title"]:  # 之前是粘链接分析的，没有标题，这次知道了就补上
             db.execute("UPDATE vc_snapshots SET title=?, author=? WHERE vid=?", (meta["title"], meta["author"], vid))
@@ -1636,17 +1677,17 @@ def api_analysis_start(b):
     return {"vid": vid, "started": True}
 
 
-def vc_classified(comments, author, which):
+def vc_classified(comments, author, which, *, timed=True):
     """把快照里的评论打标签：沿用自己作品那套规则（纯表情 / 疑似批量），主题换成指定的那套，提问按严的判。"""
     rows = [{"cid": c["cid"], "text": c["text"], "digg": c["digg"], "ctime": c["ctime"], "nick": c["nick"], "avatar": "",
              "is_me": 1 if (author and c["nick"] == author) else 0, "first_seen": 0, "uid": c.get("u") or "",
              "item_id": ""} for c in comments]
     comp = compile_topics(get_topics()) if which == "mine" else _VC_COMP
-    return classify_comments(rows, 0, {}, set(), comp, strict_questions=True)
+    return classify_comments(rows, 0, {}, set(), comp, strict_questions=True, detect_bursts=timed)
 
 
 def vc_pool(snap, which="general"):
-    items = vc_classified(json.loads(snap["data"] or "[]"), snap["author"], which)
+    items = vc_classified(json.loads(snap["data"] or "[]"), snap["author"], which, timed=not xhs_research.note_key(snap["link"] if "link" in snap.keys() else ""))
     skipped = {"emoji": 0, "batchy": 0, "author": 0}
     pool = []
     for c in items:
@@ -1739,7 +1780,7 @@ def vc_job_public(vid):
 def api_analysis(qs):
     """看一条视频的评论区分析。正在拉的话带上进度；拉过的带上快照信息、关键词分析、AI 总结（有的话）。"""
     vid, which = qs.get("id", ""), qs.get("set", "general")
-    if not VID_RE.fullmatch(vid) or which not in VC_SETS:
+    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)) or which not in VC_SETS:
         return 400, {"message": "参数不对"}
     job, snap = vc_job_public(vid), vc_latest(vid)
     if not snap and not job:
@@ -1763,7 +1804,7 @@ def vc_all():
 def api_analysis_title(b):
     """给粘链接分析的视频起个名字（那种拿不到标题）。"""
     vid = str(b.get("id") or "")
-    if not VID_RE.fullmatch(vid):
+    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
     db.execute("UPDATE vc_snapshots SET title=? WHERE vid=?", (" ".join(str(b.get("title") or "").split())[:300], vid))
     return {"ok": True}
@@ -1771,7 +1812,7 @@ def api_analysis_title(b):
 
 def api_analysis_delete(b):
     vid = str(b.get("id") or "")
-    if not VID_RE.fullmatch(vid):
+    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
     j = VC_JOBS.get(vid)
     if j and j["state"] in ("queued", "running"):
@@ -1785,7 +1826,7 @@ def api_analysis_delete(b):
 def api_analysis_export(qs):
     """把分析结果导出成 Markdown，方便发给你常用的 AI 助手做更深的总结。只用存下的数据，不调接口。"""
     vid, which = qs.get("id", ""), qs.get("set", "general")
-    if not VID_RE.fullmatch(vid) or which not in VC_SETS:
+    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)) or which not in VC_SETS:
         return 400, {"message": "参数不对"}
     snap = vc_latest(vid)
     if not snap:
@@ -2004,7 +2045,7 @@ def api_analysis_ai(b):
     if DEMO:
         return demo_vc_ai(b)
     vid = str(b.get("id") or "")
-    if not VID_RE.fullmatch(vid):
+    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
     snap = vc_latest(vid)
     if not snap:
@@ -2144,6 +2185,9 @@ class Task:
     def __init__(self, tid, kind, params):
         self.id, self.kind, self.params = tid, kind, params
         self.state, self.step, self.steps, self.label = "queued", 0, 1, "排队中"
+        self.report_id = params.get("resume_id")
+        self.prior_usage = {}
+        self.summary_error = ""
         self.cli_calls = self.ai_calls = self.pt = self.ct = 0
         self.cost, self.unpriced, self.cancel, self.models, self.lock = 0.0, False, False, set(), threading.Lock()
 
@@ -2181,7 +2225,13 @@ class Task:
             raise Cancelled()
         if DEMO:   # 演示里「AI」这一步给的是预置的结果，不调 DeepSeek
             return demo_ai(self, messages, role)
-        res, err = deepseek.chat(messages, max_tokens, True, role)
+        if self.params.get("platform") == "xiaohongshu":
+            messages = [dict(m) for m in messages]
+            for message in messages:
+                if message["role"] == "system":
+                    message["content"] += "\n数据来源是小红书笔记。按实际提供的标题、正文或评论分析，没有视频转写时不要推测视频内容。"
+        thinking = self.params.get("thinking") if self.params.get("resume_id") else None
+        res, err = deepseek.chat(messages, max_tokens, True, role, thinking=thinking)
         with self.lock:
             self.ai_calls += 1
             if res:
@@ -2191,6 +2241,9 @@ class Task:
                 self.unpriced = self.unpriced or c is None
                 self.cost += c or 0
                 self.models.add(res["model"])
+        if res and self.kind == "radar" and role == "deep":
+            usage = {k: res[k] for k in ("model", "output_limit", "thinking", "finish", "usage")}
+            analysis_jobs.record_summary_usage(self, usage)
         if err:
             raise RuntimeError(err)
         if res["finish"] == "length":
@@ -2205,7 +2258,7 @@ class Task:
 
 
 def run_analysis_report(task):
-    if DEMO:
+    if DEMO and not task.params.get("resume_id"):
         demo_warm()
     title, key, blocks, videos = AN_RUN[task.kind](task)
     if DEMO:
@@ -2222,8 +2275,31 @@ analysis_jobs = AnalysisJobs(db, AN_KINDS, Task, run_analysis_report, log_analys
 
 
 def an_params(kind, b):
+    p = dict(b) if isinstance(b, dict) else {}
+    xhs = p.get("platform") == "xiaohongshu"
+    if xhs and (DEMO or not platforms.preferred_profile()):
+        return None, "请在正式看台的平台接入中选好浏览器。"
+    result, error = analysis_params(kind, p)
+    if result is not None and xhs:
+        result.update(platform="xiaohongshu", profile=platforms.preferred_profile(), local_only=p.get("local_only") is True)
+    return result, error
+
+
+def analysis_params(kind, b):
     """把网页传来的参数收拾干净。返回 (参数, None) 或 (None, 提示)。"""
     p = b if isinstance(b, dict) else {}
+    if kind == "radar" and "resume_id" in p:
+        rid = to_int(p["resume_id"])
+        row = db.one("SELECT ai_calls,params FROM an_reports WHERE kind='radar' AND id=? AND radar_input IS NOT NULL", (rid,))
+        scope = json.loads(row["params"] or "{}") if row else {}
+        if (not row or scope.get("platform") != p.get("platform") or
+                (scope.get("platform") == "xiaohongshu" and scope.get("profile") != platforms.preferred_profile())):
+            return None, "这份报告没有待补的原样本汇总"
+        if "expected_calls" in p and p["expected_calls"] != row["ai_calls"]:
+            return None, "这份报告已经更新，请重新估算"
+        if not deepseek.key()[0]:
+            return None, "先在设置里填好 DeepSeek 的 key，再补汇总"
+        return {"resume_id": rid, "thinking": p.get("thinking") is True, "expected_calls": row["ai_calls"]}, None
     if kind == "radar":
         kws = clean_list(p.get("keywords"), 5, 20)
         if not kws:
@@ -2232,8 +2308,20 @@ def an_params(kind, b):
                 "n": max(10, min(60, to_int(p.get("n")) or 30))}, None
     if kind == "bench":
         vids = []
+        p.pop("_links", None)
         for raw in (p.get("vids") if isinstance(p.get("vids"), list) else [])[:8]:
-            vid, err = parse_video_ref(raw)
+            if p.get("platform") == "xiaohongshu":
+                text = str(raw).strip()
+                vid = text if xhs_research.NOTE_ID.fullmatch(text) else xhs_research.note_key(text)
+                saved = vid_get(vid) if vid else None
+                offered = (p.get("links") or {}).get(vid) if isinstance(p.get("links"), dict) else None
+                link = text if xhs_research.signed_link(text) else offered if vid and xhs_research.note_key(offered) == vid else (saved or {}).get("link")
+                if not vid or not xhs_research.signed_link(link):
+                    return None, "请从小红书网页版复制笔记的完整链接，或选择已搜索到的笔记。"
+                p.setdefault("_links", {})[vid] = link
+                err = None
+            else:
+                vid, err = parse_video_ref(raw)
             if err:
                 return None, err
             if vid not in vids:
@@ -2242,7 +2330,7 @@ def an_params(kind, b):
             return None, "先选或者粘贴至少一条对标视频"
         if len(vids) > 5:
             return None, "一次最多对比 5 条"
-        return {"vids": vids}, None
+        return {"vids": vids, **({"links": p["_links"]} if p.get("_links") else {})}, None
     if kind == "mine":
         if p.get("platform") == "xiaohongshu":
             profile = platforms.preferred_profile()
@@ -2261,6 +2349,27 @@ def est_tokens(chars_in, out):
 
 def an_estimate(kind, p):
     """开跑前估一下：要调几次抖音接口、几次 AI、大概多少 token 和钱。能用缓存的不算。"""
+    if kind == "radar" and p.get("resume_id"):
+        row = db.one("SELECT radar_input FROM an_reports WHERE id=?", (p["resume_id"],))
+        if not row or not row["radar_input"]:
+            return None
+        messages = json.loads(row["radar_input"])["messages"]
+        tin = round(sum(len(m["content"]) for m in messages) * 0.6)
+        tout = 3500 + (THINKING_TOKEN_ALLOWANCE if p["thinking"] else 0)
+        model = deepseek.model("deep")
+        price = ai_cost(model, {"prompt": tin, "completion": tout, "cache": 0}, time.time())
+        return {"cli": 0, "ai": 1, "tokens": tin + tout, "cost": price, "models": [model], "has_ai": True,
+                "notes": ["使用这份报告保存的视频提炼、评论和当时的定位，只补一次汇总，费用按实际用量计算。"]}
+    if p.get("platform") == "xiaohongshu" and kind in ("radar", "pulse", "bench"):
+        keywords = p.get("keywords", [])
+        sample = p.get("n", 0)
+        reads = len(keywords) + min(sample, 10) if kind == "radar" else len(keywords) if kind == "pulse" else 2 * len(p["vids"])
+        ai = sample + 1 if kind == "radar" else 1 if kind == "pulse" else len(p["vids"]) + int(len(p["vids"]) > 1)
+        enabled = bool(deepseek.key()[0]) and not p.get("local_only")
+        return {"cli": reads, "ai": ai if enabled else 0, "tokens": ai * 5000 if enabled else 0, "cost": None if enabled else 0,
+                "models": [deepseek.model("deep")] if enabled else [], "has_ai": enabled,
+                "notes": ["从小红书网页版读取公开笔记和可见评论，搜索会使用当前浏览器的登录状态。",
+                          "估算是调用上限，已有样本会复用。分析范围限于读到的笔记。"]}
     if kind == "mine" and p.get("local_only"):
         return {"cli": 0, "ai": 0, "tokens": 0, "cost": 0, "has_ai": False, "notes": ["使用本机已同步的小红书评论。"]}
     has_ai = bool(deepseek.key()[0])
@@ -2334,13 +2443,16 @@ def api_an_estimate(b):
     p, err = an_params(kind, b.get("params"))
     if err:
         return 400, {"message": err}
-    if DEMO:   # 演示：不管填了什么，估的和跑的都是预置的那一套
+    if DEMO and not p.get("resume_id"):   # 演示：不管填了什么，估的和跑的都是预置的那一套
         p = dict(DEMO_PARAMS[kind])
         demo_warm()
         est = an_estimate(kind, p)
         est["notes"].insert(0, DEMO_EST_NOTE)
         return {"kind": kind, "params": p, "estimate": est, "demo": True}
-    return {"kind": kind, "params": p, "estimate": an_estimate(kind, p)}
+    est = an_estimate(kind, p)
+    if est is None:
+        return 409, {"message": "这份报告已经更新，请刷新报告"}
+    return {"kind": kind, "params": p, "estimate": est}
 
 
 def api_an_start(b):
@@ -2348,16 +2460,18 @@ def api_an_start(b):
     kind = str(b.get("kind") or "")
     if kind not in AN_KINDS:
         return 400, {"message": "没有这种分析"}
-    if not b.get("confirmed"):
+    if b.get("confirmed") is not True:
         return 400, {"message": "要先看过估算再确认"}
     p, err = an_params(kind, b.get("params"))
     if err:
         return 400, {"message": err}
-    if DEMO:
+    if p.get("resume_id") and "expected_calls" not in (b.get("params") or {}):
+        return 400, {"message": "先估算本次补汇总的用量"}
+    if DEMO and not p.get("resume_id"):
         p = dict(DEMO_PARAMS[kind])
     task = analysis_jobs.submit(kind, p, limit=3)
     if task is None:
-        return 409, {"message": "排队的分析有点多了，等前面的跑完"}
+        return 409, {"message": "这份汇总正在处理或已经更新，请刷新报告" if p.get("resume_id") else "排队的分析有点多了，等前面的跑完"}
     return {"task": task}
 
 
@@ -2384,16 +2498,19 @@ def report_head(r):
     return {"id": r["id"], "kind": r["kind"], "kind_name": AN_KINDS.get(r["kind"], r["kind"]), "key": r["key"],
             "title": show_title(r["title"]), "ts": r["ts"], "cli_calls": r["cli_calls"], "ai_calls": r["ai_calls"],
             "prompt_tokens": r["prompt_tokens"], "completion_tokens": r["completion_tokens"], "cost": r["cost"],
-            "models": r["models"], "params": json.loads(r["params"] or "{}")}
+            "models": r["models"], "params": json.loads(r["params"] or "{}"),
+            "summary_state": r["summary_state"], "can_resume": bool(r["radar_input"])}
 
 
 def api_an_reports(qs):
     kind = qs.get("kind", "")
-    rows = db.query("SELECT * FROM an_reports WHERE kind=? ORDER BY ts DESC, id DESC LIMIT 40", (kind,)) if kind in AN_KINDS else \
-        db.query("SELECT * FROM an_reports ORDER BY ts DESC, id DESC LIMIT 40")
-    if kind == "mine":
-        scope = "小红书:" + str(platforms.preferred_profile()) if qs.get("platform") == "xiaohongshu" else "账号"
-        rows = db.query("SELECT * FROM an_reports WHERE kind=? AND key=? ORDER BY ts DESC, id DESC LIMIT 40", (kind, scope))
+    if kind in AN_KINDS:
+        platform = qs.get("platform") or "douyin"
+        rows = db.query("""SELECT * FROM an_reports WHERE kind=? AND COALESCE(json_extract(params,'$.platform'),'douyin')=?
+                        AND (?='douyin' OR json_extract(params,'$.profile')=?) ORDER BY ts DESC,id DESC LIMIT 40""",
+                        (kind, platform, platform, platforms.preferred_profile()))
+    else:
+        rows = db.query("SELECT * FROM an_reports ORDER BY ts DESC, id DESC LIMIT 40")
     return {"reports": [report_head(r) for r in rows]}
 
 
@@ -2405,7 +2522,8 @@ def api_an_report(qs):
 
 
 def api_an_report_delete(b):
-    db.execute("DELETE FROM an_reports WHERE id=?", (to_int(b.get("id")),))
+    if not analysis_jobs.delete_report(to_int(b.get("id"))):
+        return 409, {"message": "这份报告正在汇总，请等任务结束后再删除"}
     return {"ok": True}
 
 
@@ -2469,6 +2587,8 @@ def api_an_report_export(qs):
             + (f"（{r['models']}，{r['prompt_tokens']} + {r['completion_tokens']} tokens"
                + (f"，约 ¥{r['cost']:.3f}" if r["cost"] is not None else "") + "）" if r["ai_calls"] else ""),
             "- 标了「AI 归纳」的部分是 DeepSeek 写的，其余数字是本机数出来的", ""]
+    if r["summary_state"] == "partial":
+        head.insert(2, "- 样本已保存，AI 汇总待补")
     slug = re.sub(r"[^0-9A-Za-z一-鿿]+", "", title)[:24] or str(r["id"])
     return {"markdown": "\n".join(head) + blocks_md(d["blocks"], d.get("videos") or {}),
             "filename": f"{slug}_{time.strftime('%Y-%m-%d', time.localtime(r['ts']))}.md"}
@@ -2490,9 +2610,9 @@ def vid_get(vid):
     return dict(r) if r else None
 
 
-def vid_public(vid):
+def vid_public(vid, cached=None):
     """报告里引用一条视频时带的信息（都是公开信息：标题、作者、点赞、链接、封面）。"""
-    v = vid_get(vid)
+    v = cached if cached is not None else vid_get(vid)
     if v:
         return {k: v[k] for k in ("title", "author", "likes", "link", "cover", "ctime", "duration")}
     m = vc_meta(vid)
@@ -2513,11 +2633,29 @@ def search_cache_get(kw, days, need):
     return None
 
 
+def task_is_xhs(task):
+    return task.params.get("platform") == "xiaohongshu"
+
+
+def research_key(task, key):
+    return f"小红书:{task.params['profile']}:{key}" if task_is_xhs(task) else key
+
+
 def search_videos(task, kw, days, need):
     """按「最多点赞、近 N 天」搜，直到凑够 need 条。结果连同自带的截断文字稿一起缓存。"""
-    hit = search_cache_get(kw, days, need)
+    scoped_kw = research_key(task, kw)
+    hit = search_cache_get(scoped_kw, days, need)
     if hit is not None:
         return hit[:need]
+    if task_is_xhs(task):
+        task.cli_calls += 1
+        rows = xhs_research.search(task.params["profile"], kw, days, need)
+        for row in rows:
+            vid_put(row, "")
+        ids = [r["id"] for r in rows]
+        db.execute("INSERT OR REPLACE INTO search_cache(key,ts,data) VALUES(?,?,?)",
+                   (search_key(scoped_kw, days), int(time.time()), json.dumps(ids + (["#end"] if len(ids) < need else []))))
+        return ids
     vids, cursor, sid, ended = [], 0, "", False
     for _page in range(-(-need // 8) + 1):
         args = ["search", "video", f"--keyword={kw}", "--count", "20", "--sort-type", "1", "--publish-time", str(days)]
@@ -2556,6 +2694,12 @@ def comments_light(task, vid):
     r = db.one("SELECT ts, data FROM cm_cache WHERE vid=?", (vid,))
     if r and time.time() - r["ts"] < COMMENT_FRESH:
         return json.loads(r["data"])
+    if task_is_xhs(task):
+        task.cli_calls += 1
+        cs = xhs_research.comments(task.params["profile"], vid_get(vid)["link"])
+        db.execute("INSERT OR REPLACE INTO cm_cache(vid, ts, data) VALUES(?,?,?)",
+                   (vid, int(time.time()), json.dumps(cs, ensure_ascii=False)))
+        return cs
     d = task.cli(["comment", "list", "--video-id", vid, "--page-size", "50", "--page-token", "0"])
     if not biz_ok(d):
         return []
@@ -2571,9 +2715,9 @@ def safe_text(t, n):
     return cut(URL_RE.sub(" ", AT_RE.sub(" ", t or "")), n)
 
 
-def good_comments(cs, author=""):
+def good_comments(cs, author="", *, timed=True):
     """评论里有内容的那些（去掉纯表情、疑似批量、作者自己的），按点赞排。"""
-    items = vc_classified(cs, author, "general")
+    items = vc_classified(cs, author, "general", timed=timed)
     pool = [c for c in items if not (c["is_me"] or c["emoji_only"] or c["batchy"])]
     pool.sort(key=lambda c: (-c["digg"], -c["ctime"]))
     return pool
@@ -2664,7 +2808,9 @@ def med(nums):
     return s[len(s) // 2] if s else 0
 
 
-def no_ai_note():
+def no_ai_note(task=None):
+    if task and task.params.get("local_only"):
+        return {"t": "note", "text": "本次按所选方式统计样本，没有调用 AI。"}
     return {"t": "note", "text": "这份报告没有 AI 归纳：还没填 DeepSeek 的 key。到「设置」里填好再跑一次，会补上话题归纳和选题建议（数据走缓存，不重复拉）。"}
 
 
@@ -2682,11 +2828,21 @@ RADAR_SYSTEM = AI_GUARD + """
 
 
 def run_radar(task):
+    if task.params.get("resume_id"):
+        row = db.one("SELECT * FROM an_reports WHERE kind='radar' AND id=?", (task.report_id,))
+        if not row or not row["radar_input"] or row["ai_calls"] != task.params["expected_calls"]:
+            raise RuntimeError("这份报告已更新，请重新估算")
+        task.prior_usage = {k: row[k] for k in ("cli_calls", "ai_calls", "prompt_tokens", "completion_tokens", "cost", "models")}
+        saved = json.loads(row["data"])
+        base = (row["title"], row["key"], [b for b in saved["blocks"] if not b.get("summary_notice")], saved["videos"])
+        task.steps = 1
+        task.at(1, "用原样本补汇总")
+        return summarize_radar(task, base, json.loads(row["radar_input"]))
     p = task.params
     kws, days, n = p["keywords"], p["days"], p["n"]
-    has_ai = bool(deepseek.key()[0])
+    has_ai = bool(deepseek.key()[0]) and not task.params.get("local_only")
     task.steps = 4 if has_ai else 2
-    task.at(1, "搜索近期高赞视频")
+    task.at(1, "搜索近期高赞笔记" if task_is_xhs(task) else "搜索近期高赞视频")
     per = -(-n // len(kws))
     vids = []
     for kw in kws:
@@ -2699,11 +2855,19 @@ def run_radar(task):
         raise RuntimeError("没搜到视频，换个关键词或者把时间放宽到 7 天")
     key, win = "、".join(kws), "近 1 天" if days == 1 else "近 7 天"
     L = lambda v: info[v]["likes"] or 0  # noqa: E731
-    total_likes = sum(L(v) for v in vids) or 1
+    total_likes = sum(L(v) for v in vids)
     task.at(2, "看前 10 条的评论")
-    qs_all, cm_lines = [], []
+    qs_all, cm_lines, failed_comments = [], [], []
     for v in vids[:10]:
-        pool = good_comments(comments_light(task, v), info[v]["author"])
+        try:
+            pool = good_comments(comments_light(task, v), info[v]["author"], timed=not task_is_xhs(task))
+        except platform_bridge.BridgeError as error:
+            if not task_is_xhs(task):
+                raise
+            failed_comments.append(str(error))
+            if error.status in (401, 429, 503):
+                break
+            continue
         qs_all += [(c, v) for c in pool if c["is_q"]]
         cm_lines += [(c["digg"], safe_text(c["text"], 120)) for c in pool[:12]]
     qs_all.sort(key=lambda t: -t[0]["digg"])
@@ -2712,104 +2876,129 @@ def run_radar(task):
         by_author[info[v]["author"] or "未知"].append(v)
     blocks = [{"t": "stats", "items": [["样本", f"{len(vids)} 条", f"「{key}」{win}点赞最高的"], ["作者", f"{len(by_author)} 个", ""],
                                       ["点赞合计", fmt_wan(total_likes), f"最高一条 {fmt_wan(L(vids[0]))}"],
-                                      ["前 3 条占了点赞的", f"{round(sum(L(v) for v in vids[:3]) * 100 / total_likes)}%", ""]]}]
-    digests, sug = {}, None
-    summary_truncated = False
+                                      ["前 3 条占了点赞的", f"{round(sum(L(v) for v in vids[:3]) * 100 / (total_likes or 1))}%", ""]]}]
+    digests = {}
     if has_ai:
         task.at(3, "逐条提炼")
         digests, errs = digests_for(task, vids)
         if not digests:
             raise RuntimeError(errs[0] if errs else "AI 提炼一条都没成功")
-        task.at(4, "汇总成报告")
         lines = []
         for i, v in enumerate(vids, 1):
             d = digests.get(v) or {}
             lines.append(f"#{i}｜{info[v]['author'] or '未知'}｜{L(v)} 赞｜{safe_text(info[v]['title'], 60)}"
                          + (f"｜话题：{d['topic']}｜角度：{d['angle']}｜形式：{d['format']}｜钩子：{d['hook']}｜观点：{'；'.join(d['points'])}"
                             if d else ""))
-        before = previous_topics("radar", key, "大家都在讲什么")
+        before = previous_topics("radar", research_key(task, key), "大家都在讲什么")
         cm_lines.sort(key=lambda t: -t[0])
         user = (me_context() + f"\n\n赛道关键词：{key}（{win}）\n\n视频（共 {len(vids)} 条）：\n" + "\n".join(lines)
                 + "\n\n评论区高赞评论（[点赞] 正文）：\n" + "\n".join(f"[{d}] {t}" for d, t in cm_lines[:60])
                 + ("\n\n上一期的话题：" + "、".join(before) if before else "\n\n没有上一期。") + "\n\n请输出 json。")
-        try:
-            o = task.ai([{"role": "system", "content": RADAR_SYSTEM}, {"role": "user", "content": user}], 3500, "deep")
-        except AIOutputTruncated:
-            summary_truncated = True
-            o = {}
-            blocks.insert(0, {"t": "note", "text": "AI 汇总被截断。这份报告保留了本机统计、来源视频和已完成的逐条提炼。需要完整汇总时，可在「设置」关闭「汇总时开深度思考」，再用原条件估算。"})
-        if cut(o.get("summary"), 500):
-            blocks.insert(0, {"t": "lead", "ai": True, "text": cut(o.get("summary"), 500)})
-        rows, used = [], set()
-        for c in o.get("clusters") if isinstance(o.get("clusters"), list) else []:
-            if not isinstance(c, dict) or not cut(c.get("name"), 24):
-                continue
-            cv = [vids[i - 1] for i in idxs(c.get("videos"), len(vids)) if vids[i - 1] not in used]
-            used.update(cv)
-            if not cv:
-                continue
-            cv.sort(key=lambda v: -L(v))
-            authors = {info[v]["author"] for v in cv}
-            share = round(sum(L(v) for v in cv) * 100 / total_likes)
-            rows.append({"name": cut(c["name"], 24), "n": len(cv), "share": round(len(cv) * 100 / len(vids)),
-                         "sub": f"{len(authors)} 个作者在讲，占点赞的 {share}%", "text": cut(c.get("what"), 160), "vids": cv[:3],
-                         "authors": len(authors)})
-        rows.sort(key=lambda r: -r["n"])
-        if rows:
-            blocks.append({"t": "bars", "title": "大家都在讲什么", "ai": True, "unit": " 条", "rows": rows,
-                           "note": "话题是 AI 归的类；条数、作者数、点赞占比是按它的归类数出来的。"})
-            top3 = sum(r["n"] for r in rows[:3])
-            red = [r for r in rows if r["authors"] >= 4 or r["share"] >= 25]
-            blocks.append({"t": "items", "title": "同质化程度", "items": [
-                {"title": f"前 3 个话题占了样本的 {round(top3 * 100 / len(vids))}%",
-                 "text": "越高说明大家越挤在同几件事上。"}] + [
-                {"title": f"红海：{r['name']}", "text": f"{r['authors']} 个作者、{r['n']} 条视频在讲同一件事", "vids": r["vids"][:2]}
-                for r in red[:4]]})
-        fresh = []
-        mid = med([L(v) for v in vids])
-        for f in o.get("fresh") if isinstance(o.get("fresh"), list) else []:
-            if not isinstance(f, dict) or not cut(f.get("topic"), 40):
-                continue
-            fv = [vids[i - 1] for i in idxs(f.get("videos"), len(vids))]
-            hot = bool(fv) and max(L(v) for v in fv) >= mid
-            fresh.append({"title": cut(f["topic"], 40), "text": cut(f.get("why"), 200), "vids": fv[:2],
-                          "meta": "、".join(x for x in ["这期新冒出来的（AI 对比上一期）" if f.get("new") is True and before else "",
-                                                        "互动高于样本中位数" if hot else ""] if x)})
-        if fresh:
-            blocks.append({"t": "items", "title": "新且独特的", "ai": True, "items": fresh[:4]})
-        aud = o.get("audience") if isinstance(o.get("audience"), dict) else {}
-        if strs(aud.get("focus"), 5) or strs(aud.get("questions"), 6):
-            blocks.append({"t": "items", "title": "观众在关注什么", "ai": True, "items":
-                           [{"title": t} for t in strs(aud.get("focus"), 5)]
-                           + [{"title": "在问：" + t} for t in strs(aud.get("questions"), 6)]})
-        what = {cut(c.get("author"), 60): cut(c.get("what"), 160) for c in (o.get("creators") or []) if isinstance(c, dict)}
-        sug = [{"title": cut(s.get("title"), 80), "rows": [["角度", cut(s.get("angle"), 200)], ["为什么现在做", cut(s.get("why_now"), 200)],
-                                                           ["为什么是你来讲", cut(s.get("why_you"), 200)]],
-                "flag": brand_flag(s.get("title"), s.get("angle"), s.get("why_now"), s.get("why_you"))}
-               for s in (o.get("suggestions") or []) if isinstance(s, dict) and cut(s.get("title"), 80)][:5]
-    else:
-        what = {}
+    if failed_comments:
+        blocks.append({"t": "note", "text": "部分笔记的评论未能读取。已保留搜索样本，观众提问仅覆盖读到的评论。" + failed_comments[0]})
     if qs_all:
-        blocks.append({"t": "quotes", "title": "评论区在问什么", "note": "前 10 条视频各看了最热的一页评论，按点赞排。",
+        blocks.append({"t": "quotes", "title": "评论区在问什么", "note": "从前 10 篇笔记可见评论中按点赞排序。" if task_is_xhs(task) else "前 10 条视频各看了最热的一页评论，按点赞排。",
                        "items": [{"text": c["text"], "digg": c["digg"], "vid": v} for c, v in qs_all[:10]]})
     top_authors = sorted(by_author.items(), key=lambda kv: (-len(kv[1]), -sum(L(v) for v in kv[1])))[:8]
-    blocks.append({"t": "items", "title": "博主们各自在讲什么", "ai": bool(what), "items": [
-        {"title": a, "meta": f"{len(vs)} 条，合计 {fmt_wan(sum(L(v) for v in vs))} 赞", "text": what.get(a, ""),
+    blocks.append({"t": "items", "title": "样本中的博主", "ai": False, "items": [
+        {"title": a, "meta": f"{len(vs)} 条，合计 {fmt_wan(sum(L(v) for v in vs))} 赞", "text": "",
          "vids": sorted(vs, key=lambda v: -L(v))[:2]} for a, vs in top_authors]})
-    if sug:
-        blocks.append({"t": "suggest", "title": "给你的选题建议", "ai": True, "items": sug,
-                       "note": "这是 AI 结合你的定位给的建议，拿来参考，别当结论。"})
-    if not has_ai or summary_truncated:
-        hw = hot_words([((info[v]["title"] or "") + " " + (info[v]["text"] or "")[:800], L(v)) for v in vids], 20)
-        if hw:
-            blocks.append({"t": "bars", "title": "标题和文字稿里的高频词", "unit": " 条", "rows":
-                           [{"name": w["w"], "n": w["n"], "share": round(w["n"] * 100 / len(vids))} for w in hw]})
-        if not has_ai:
-            blocks.append(no_ai_note())
-    blocks.append({"t": "videos", "title": "来源视频", "note": "按点赞从高到低。", "items": [
+    hw = hot_words([((info[v]["title"] or "") + " " + (info[v]["text"] or "")[:800], L(v)) for v in vids], 20)
+    if hw:
+        blocks.append({"t": "bars", "title": "笔记标题里的高频词" if task_is_xhs(task) else "标题和文字稿里的高频词", "unit": " 条", "rows":
+                       [{"name": w["w"], "n": w["n"], "share": round(w["n"] * 100 / len(vids))} for w in hw]})
+    if not has_ai:
+        blocks.append(no_ai_note(task))
+    blocks.append({"t": "videos", "title": "来源笔记" if task_is_xhs(task) else "来源视频", "note": "按点赞从高到低。", "items": [
         {"vid": v, "digest": (lambda d: f"{d['topic']}｜{d['angle']}" if d else "")(digests.get(v))} for v in vids]})
-    blocks.append({"t": "note", "text": f"样本是用你的账号搜「{key}」、按最多点赞筛{win}得到的，会进你的抖音搜索记录。它不是这个赛道的全部，只是点赞最高的一批。"})
-    return f"赛道雷达：{key}（{win}）", key, blocks, {v: vid_public(v) for v in vids}
+    blocks.append({"t": "note", "text": f"样本来自小红书「{key}」{win}的搜索结果，按点赞排序。" if task_is_xhs(task) else f"样本是用你的账号搜「{key}」、按最多点赞筛{win}得到的，会进你的抖音搜索记录。它不是这个赛道的全部，只是点赞最高的一批。"})
+    base = (f"赛道雷达：{key}（{win}）", research_key(task, key), blocks, {v: vid_public(v, info[v]) for v in vids})
+    if not has_ai:
+        return base
+    snapshot = {"messages": [{"role": "system", "content": RADAR_SYSTEM}, {"role": "user", "content": user}],
+                "has_previous": bool(before)}
+    if task.id > 0:
+        analysis_jobs.checkpoint(task, base, snapshot)
+    task.at(4, "汇总成报告")
+    return summarize_radar(task, base, snapshot)
+
+
+def summarize_radar(task, base, snapshot):
+    title, key, local, info = base
+    try:
+        obj = task.ai(snapshot["messages"], 3500, "deep")
+        blocks = radar_summary_blocks(obj, local, info, snapshot)
+    except RuntimeError as error:
+        task.summary_error = str(error)
+        reason = "AI 汇总被截断" if isinstance(error, AIOutputTruncated) else str(error)
+        blocks = [{"t": "note", "summary_notice": True, "text": reason + "。样本和已完成的提炼已保存，可只补汇总。"}, *local]
+    return title, key, blocks, info
+
+
+def radar_summary_blocks(o, local, info, snapshot):
+    vids = [v["vid"] for b in local if b["t"] == "videos" for v in b["items"]]
+    L = lambda v: info[v]["likes"] or 0
+    total_likes = sum(L(v) for v in vids) or 1
+    blocks = [local[0]]
+    if cut(o.get("summary"), 500):
+        blocks.insert(0, {"t": "lead", "ai": True, "text": cut(o.get("summary"), 500)})
+    rows, used = [], set()
+    for c in o.get("clusters") if isinstance(o.get("clusters"), list) else []:
+        if not isinstance(c, dict) or not cut(c.get("name"), 24):
+            continue
+        cv = [vids[i - 1] for i in idxs(c.get("videos"), len(vids)) if vids[i - 1] not in used]
+        used.update(cv)
+        if not cv:
+            continue
+        cv.sort(key=lambda v: -L(v))
+        authors = {info[v]["author"] for v in cv}
+        share = round(sum(L(v) for v in cv) * 100 / total_likes)
+        rows.append({"name": cut(c["name"], 24), "n": len(cv), "share": round(len(cv) * 100 / len(vids)),
+                     "sub": f"{len(authors)} 个作者在讲，占点赞的 {share}%", "text": cut(c.get("what"), 160), "vids": cv[:3],
+                     "authors": len(authors)})
+    rows.sort(key=lambda r: -r["n"])
+    if rows:
+        blocks.append({"t": "bars", "title": "大家都在讲什么", "ai": True, "unit": " 条", "rows": rows,
+                       "note": "话题是 AI 归的类；条数、作者数、点赞占比是按它的归类数出来的。"})
+        top3 = sum(r["n"] for r in rows[:3])
+        red = [r for r in rows if r["authors"] >= 4 or r["share"] >= 25]
+        blocks.append({"t": "items", "title": "同质化程度", "items": [
+            {"title": f"前 3 个话题占了样本的 {round(top3 * 100 / len(vids))}%",
+             "text": "越高说明大家越挤在同几件事上。"}] + [
+            {"title": f"红海：{r['name']}", "text": f"{r['authors']} 个作者、{r['n']} 条视频在讲同一件事", "vids": r["vids"][:2]}
+            for r in red[:4]]})
+    fresh = []
+    mid = med([L(v) for v in vids])
+    for f in o.get("fresh") if isinstance(o.get("fresh"), list) else []:
+        if not isinstance(f, dict) or not cut(f.get("topic"), 40):
+            continue
+        fv = [vids[i - 1] for i in idxs(f.get("videos"), len(vids))]
+        hot = bool(fv) and max(L(v) for v in fv) >= mid
+        fresh.append({"title": cut(f["topic"], 40), "text": cut(f.get("why"), 200), "vids": fv[:2],
+                      "meta": "、".join(x for x in ["这期新冒出来的（AI 对比上一期）" if f.get("new") is True and snapshot["has_previous"] else "",
+                                                    "互动高于样本中位数" if hot else ""] if x)})
+    if fresh:
+        blocks.append({"t": "items", "title": "新且独特的", "ai": True, "items": fresh[:4]})
+    aud = o.get("audience") if isinstance(o.get("audience"), dict) else {}
+    if strs(aud.get("focus"), 5) or strs(aud.get("questions"), 6):
+        blocks.append({"t": "items", "title": "观众在关注什么", "ai": True, "items":
+                       [{"title": t} for t in strs(aud.get("focus"), 5)]
+                       + [{"title": "在问：" + t} for t in strs(aud.get("questions"), 6)]})
+    what = {cut(c.get("author"), 60): cut(c.get("what"), 160) for c in (o["creators"] if isinstance(o.get("creators"), list) else []) if isinstance(c, dict)}
+    sug = [{"title": cut(s.get("title"), 80), "rows": [["角度", cut(s.get("angle"), 200)], ["为什么现在做", cut(s.get("why_now"), 200)],
+                                                       ["为什么是你来讲", cut(s.get("why_you"), 200)]],
+            "flag": brand_flag(s.get("title"), s.get("angle"), s.get("why_now"), s.get("why_you"))}
+           for s in (o["suggestions"] if isinstance(o.get("suggestions"), list) else []) if isinstance(s, dict) and cut(s.get("title"), 80)][:5]
+    if not rows or not sug:
+        raise RuntimeError("AI 的汇总缺少可用的话题分类或选题建议")
+    blocks.extend(b for b in local if b["t"] == "quotes")
+    authors = next(b for b in local if b["t"] == "items")
+    blocks.append({**authors, "title": "博主们各自在讲什么", "ai": bool(what),
+                   "items": [{**item, "text": what.get(item["title"], "")} for item in authors["items"]]})
+    blocks.append({"t": "suggest", "title": "给你的选题建议", "ai": True, "items": sug,
+                   "note": "这是 AI 结合你的定位给的建议，拿来参考，别当结论。"})
+    blocks.extend(b for b in local if b["t"] in ("videos", "note"))
+    return blocks
 
 
 PULSE_SYSTEM = AI_GUARD + """
@@ -2825,7 +3014,7 @@ PULSE_SYSTEM = AI_GUARD + """
 
 def run_pulse(task):
     kws = task.params["keywords"]
-    has_ai = bool(deepseek.key()[0])
+    has_ai = bool(deepseek.key()[0]) and not task.params.get("local_only")
     task.steps = 2 if has_ai else 1
     task.at(1, "按大类抽样今天的高赞视频")
     rows, cat = [], {}
@@ -2846,7 +3035,7 @@ def run_pulse(task):
     if has_ai:
         task.at(2, "汇总成报告")
         lines = [f"#{i}｜{k}｜{L(v)} 赞｜{safe_text(info[v]['title'], 60)}｜{safe_text(info[v]['text'], 110)}" for i, (k, v) in enumerate(rows, 1)]
-        before = previous_topics("pulse", "大盘", "今天的注意力在哪")
+        before = previous_topics("pulse", research_key(task, "大盘"), "今天的注意力在哪")
         user = (me_context() + "\n\n抽样视频：\n" + "\n".join(lines)
                 + ("\n\n上一次的热点：" + "、".join(before) if before else "\n\n没有上一次。") + "\n\n请输出 json。")
         o = task.ai([{"role": "system", "content": PULSE_SYSTEM}, {"role": "user", "content": user}], 2600, "deep")
@@ -2869,10 +3058,10 @@ def run_pulse(task):
         if ideas:
             blocks.append({"t": "suggest", "title": "你可以借的势", "ai": True, "items": ideas, "note": "AI 建议，拿来参考。"})
     else:
-        blocks.append(no_ai_note())
-    blocks.append({"t": "videos", "title": "抽到的视频", "items": [{"vid": v, "digest": k} for k, v in sorted(rows, key=lambda r: -L(r[1]))]})
-    blocks.append({"t": "note", "text": "这是按一篮子大类关键词抽样的结果，不是全站热榜：抖音 CLI 没有热榜接口。关键词在「设置」里改。搜索会进你的抖音搜索记录。"})
-    return AN_KINDS["pulse"] + "：" + time.strftime("%m-%d %H:%M"), "大盘", blocks, {v: vid_public(v) for v in vids}
+        blocks.append(no_ai_note(task))
+    blocks.append({"t": "videos", "title": "抽到的笔记" if task_is_xhs(task) else "抽到的视频", "items": [{"vid": v, "digest": k} for k, v in sorted(rows, key=lambda r: -L(r[1]))]})
+    blocks.append({"t": "note", "text": "这是小红书各关键词近一天的搜索样本，按点赞排序。" if task_is_xhs(task) else "这是按一篮子大类关键词抽样的结果，不是全站热榜：抖音 CLI 没有热榜接口。关键词在「设置」里改。搜索会进你的抖音搜索记录。"})
+    return AN_KINDS["pulse"] + "：" + time.strftime("%m-%d %H:%M"), research_key(task, "大盘"), blocks, {v: vid_public(v) for v in vids}
 
 
 BENCH_SYSTEM = AI_GUARD + """
@@ -2949,27 +3138,38 @@ def bench_text(task, vid):
 
 def run_bench(task):
     vids = task.params["vids"]
-    has_ai = bool(deepseek.key()[0])
+    has_ai = bool(deepseek.key()[0]) and not task.params.get("local_only")
     task.steps = len(vids) * (2 if has_ai else 1) + (1 if has_ai and len(vids) > 1 else 0)
     blocks, videos, parsed, step = [], {}, [], 0
     for n, vid in enumerate(vids, 1):
-        meta = vc_meta(vid)
+        if task_is_xhs(task):
+            task.at(step + 1, f"第 {n} 篇：读取笔记正文")
+            link = task.params["links"][vid]
+            task.cli_calls += 1
+            detail = xhs_research.details(task.params["profile"], link)
+            vid_put({"id": vid, "title": detail.get("title"), "author": detail.get("author"), "likes": detail.get("likes"), "link": link}, detail.get("content", ""))
         cached = vid_get(vid)
+        meta = cached if task_is_xhs(task) else vc_meta(vid)
         if cached and not meta["title"]:
             meta.update(title=cached["title"], author=cached["author"], likes=cached["likes"])
         name = cut(meta["title"], 28) or f"作品 {vid[-6:]}"
         step += 1
         task.at(step, f"第 {n} 条：拉评论和文字稿")
-        snap = bench_comments(task, vid, meta)
-        text, text_kind = bench_text(task, vid)
+        if task_is_xhs(task):
+            rows = comments_light(task, vid)
+            snap = {**meta, "data": json.dumps(rows), "fetched": len(rows)}
+            text, text_kind = cached["text"], "笔记正文"
+        else:
+            snap = bench_comments(task, vid, meta)
+            text, text_kind = bench_text(task, vid)
         a = vc_analyze(snap, "general")
         videos[vid] = {"title": meta["title"], "author": meta["author"], "likes": meta["likes"], "link": meta["link"],
                        "cover": (cached or {}).get("cover") or "", "ctime": None, "duration": None}
         head = f"对标 {n}：{name}" if len(vids) > 1 else name
         blocks.append({"t": "stats", "title": head, "vid": vid, "items": [
-            ["作者", meta["author"] or "未知", ""], ["视频点赞", fmt_wan(meta["likes"]), ""],
+            ["作者", meta["author"] or "未知", ""], ["笔记点赞" if task_is_xhs(task) else "视频点赞", fmt_wan(meta["likes"]), ""],
             ["评论", f"{a['n']} 条有内容的", f"{a['people']} 个人，其中提问 {a['questions_n']} 条"],
-            ["文字稿", f"{len(re.sub(chr(92) + 's', '', text))} 字" if text else "没有", text_kind]]})
+            ["笔记正文" if task_is_xhs(task) else "文字稿", f"{len(re.sub(chr(92) + 's', '', text))} 字" if text else "没有", text_kind]]})
         if a["topics"]:
             blocks.append({"t": "bars", "title": "评论区在聊什么", "unit": " 条", "note": "本机按关键词粗分，一条评论可能算进两类。",
                            "rows": [{"name": t["name"], "n": t["n"], "share": t["share"], "sub": f"其中提问 {t['questions']} 条"}
@@ -3017,9 +3217,9 @@ def run_bench(task):
             top.append({"t": "suggest", "title": "它们都没讲透的空档", "ai": True, "items": gaps, "note": "AI 建议，拿来参考。"})
         blocks = top + blocks
     if not has_ai:
-        blocks.append(no_ai_note())
+        blocks.append(no_ai_note(task))
     names = "、".join(cut(videos[v]["title"], 16) or f"作品 {v[-6:]}" for v in vids)
-    return "对标分析：" + cut(names, 60), "|".join(sorted(vids)), blocks, videos
+    return "对标分析：" + cut(names, 60), research_key(task, "|".join(sorted(vids))), blocks, videos
 
 
 MINE_SYSTEM = AI_GUARD + """
@@ -3076,6 +3276,41 @@ def xhs_audience(profile):
     return works, groups, own[:20]
 
 
+def xhs_board(_qs):
+    profile = platforms.preferred_profile()
+    archive = platforms.browser_snapshot(profile, "xiaohongshu") or {}
+    account = archive.get("account") or {}
+    _, groups, _ = xhs_audience(profile)
+    follow = platforms.xhs_followups(profile)
+    seen = platforms.xhs_seen(profile)
+    works, stream, topics, followups = [], [], Counter(), []
+    for note in archive.get("items", []):
+        iid = note["id"]
+        snap = platforms.xhs_snapshot(profile, iid)
+        new_ids = {r["cid"] for r in snap.get("rows", []) if r.get("first_seen", 0) > seen.get(iid, 0)}
+        rows = [c for c in groups.get(iid, []) if not c["is_me"] and not c["emoji_only"] and not c["batchy"]]
+        for row in rows:
+            item = {"cid": row["cid"], "item": iid, "nick": row["nick"], "text": row["text"], "ctime": 0,
+                    "new": row["cid"] in new_ids, "q": bool(row["is_q"]), "open": bool(row["is_q"] and not row["my_reply"])}
+            stream.append(item)
+            topics.update(row["topics"])
+            if follow.get(row["cid"]) == iid:
+                followups.append(item)
+        works.append({"item_id": iid, "label": note["title"], "source_title": note["title"], "auto": True,
+                      "total": xhs_research.number(note.get("comments")), "polled": snap.get("synced_at"), "stored": len(rows),
+                      "new": sum(c["cid"] in new_ids for c in rows), "unanswered": sum(bool(c["is_q"] and not c["my_reply"]) for c in rows)})
+    series = archive.get("follower_history") or []
+    ts = archive.get("synced_at")
+    daily = follower_daily(series)
+    return {"platform": "xiaohongshu", "me": {"nickname": account.get("name") or "小红书", "works": len(works)},
+            "followers": {"current": account.get("followers"), "series": series, "daily": daily, "since": series[0][0] if series else None,
+                          "today": daily[-1]["delta"] if daily and daily[-1]["day"] == time.strftime("%Y-%m-%d") else None},
+            "now": int(time.time()), "works": works, "stream": stream[:40], "questions": [c for c in stream if c["open"]], "new_comments": [c for c in stream if c["new"]],
+            "followups": followups, "stored": len(stream), "insights": {"total": len(stream),
+            "topics": [{"name": name, "n": count} for name, count in topics.most_common(6)]},
+            "poll": {"last_any": ts, "tasks": {"followers": {"last": ts, "every": 300}}}}
+
+
 def run_mine(task):
     local_only = task.params.get("local_only") is True
     has_ai = not local_only and bool(deepseek.key()[0])
@@ -3124,13 +3359,13 @@ def run_mine(task):
                              f"质疑和吐槽占 {round(sum(s['doubt'] for s in ss) * 100 / n)}%"})
     if len(cmp_rows) == 2:
         blocks.append({"t": "items", "title": "商单和自己选题的评论反馈", "items": cmp_rows, "note": "这几个比例是数出来的；作品太少的时候只能看个大概。"})
-    daily = [] if xhs else follower_daily([(r["ts"], r["count"]) for r in db.query("SELECT ts, count FROM followers ORDER BY ts")])
+    daily = follower_daily((platforms.browser_snapshot(task.params["profile"], "xiaohongshu") or {}).get("follower_history", [])) if xhs else follower_daily([(r["ts"], r["count"]) for r in db.query("SELECT ts, count FROM followers ORDER BY ts")])
     if len(daily) < 7:
         growth = f"粉丝数是从看板第一次运行开始记的，现在只攒了 {len(daily)} 天，还看不出涨粉和发片的关系。攒够一两周再看。"
     else:
         best = max(daily, key=lambda d: d["delta"])
         growth = f"最近 {len(daily)} 天里，涨得最多的是 {best['day']}（{best['delta']:+d}）。"
-    if not xhs:
+    if daily or not xhs:
         blocks.append({"t": "items", "title": "粉丝增长和发片的关系", "items": [{"title": growth}] + [
             {"title": f"{d['day']}", "meta": f"{d['delta']:+d}"} for d in (daily[-7:] if len(daily) >= 7 else [])]})
     if has_ai:
@@ -3185,7 +3420,7 @@ def run_mine(task):
             if top:
                 blocks.append({"t": "items", "title": "提问集中的笔记", "items": top})
         if not local_only:
-            blocks.append(no_ai_note())
+            blocks.append(no_ai_note(task))
     blocks.append({"t": "note", "text": f"本次统计覆盖 {len(works)} 条已同步评论的作品。观众画像依据评论内容和互动记录。播放和点赞可在账号数据页查看。"})
     if xhs:
         blocks[-1]["text"] = f"已核对 {len(works)} 篇小红书笔记。观众样本已排除作者自己的评论、平台标注的 AI 回复和纯表情。"
@@ -3201,11 +3436,14 @@ def api_brief(_qs):
     """首页「今日简报」：每类分析最近一份报告的要点 + 手上的待办。"""
     out = []
     for kind in AN_KINDS:
-        r = db.one("SELECT * FROM an_reports WHERE kind=? AND key NOT LIKE '小红书:%' ORDER BY ts DESC, id DESC LIMIT 1", (kind,))
+        platform = _qs.get("platform") or "douyin"
+        r = db.one("""SELECT * FROM an_reports WHERE kind=? AND COALESCE(json_extract(params,'$.platform'),'douyin')=?
+                   AND (?='douyin' OR json_extract(params,'$.profile')=?) ORDER BY ts DESC,id DESC LIMIT 1""",
+                   (kind, platform, platform, platforms.preferred_profile()))
         if not r:
             out.append({"kind": kind, "kind_name": AN_KINDS[kind], "report": None})
             continue
-        blocks = json.loads(r["data"])["blocks"]
+        blocks = [] if r["summary_state"] == "partial" else json.loads(r["data"])["blocks"]
         lead = next((b["text"] for b in blocks if b["t"] == "lead"), "")
         sug = next((b for b in blocks if b["t"] == "suggest"), None)
         first = next((b for b in blocks if b["t"] in ("bars", "items") and b.get("title")), None)
@@ -3213,7 +3451,7 @@ def api_brief(_qs):
         out.append({"kind": kind, "kind_name": AN_KINDS[kind], "report": {
             **report_head(r), "lead": lead, "points_title": first["title"] if first else "", "points": points,
             "suggestions": [i["title"] for i in sug["items"][:3]] if sug else []}})
-    return {"reports": out, "live": analysis_jobs.live(), "ai_ready": bool(deepseek.key()[0])}
+    return {"reports": out, "live": [t for t in analysis_jobs.live() if (t["params"].get("platform") or "douyin") == platform], "ai_ready": bool(deepseek.key()[0])}
 
 
 def api_refresh(b):
@@ -3693,7 +3931,8 @@ def demo_ai(task, messages, role):
 
 def demo_finish(blocks, videos):
     """演示报告收尾：末尾写明是虚构的；视频的链接抹掉（这些作品并不存在，点了也打不开）。"""
-    blocks.append({"t": "note", "text": DEMO_NOTE})
+    if not any(b.get("text") == DEMO_NOTE for b in blocks):
+        blocks.append({"t": "note", "text": DEMO_NOTE})
     for v in videos.values():
         v["link"] = ""
     return blocks, videos
@@ -3974,7 +4213,7 @@ def demo_vc_start(b):
         vid, err = parse_video_ref(b.get("input"))
         if err:
             return 400, {"message": err}
-    if not VID_RE.fullmatch(vid):
+    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
         return 400, {"message": "作品 ID 不对"}
     if vc_latest(vid) and not b.get("fresh"):
         return {"vid": vid, "cached": True}
@@ -3988,7 +4227,7 @@ def demo_vc_start(b):
 def demo_vc_ai(b):
     """演示里的「AI 总结」：不调 DeepSeek。照这份快照本机数出来的主题，拼一份示例总结（原话都是快照里真有的评论）。"""
     vid = str(b.get("id") or "")
-    if not VID_RE.fullmatch(vid):
+    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
     snap = vc_latest(vid)
     if not snap:
@@ -4060,7 +4299,7 @@ def api_platform_preview(data):
         return error.status, error.payload()
 
 
-GET_ROUTES = {"/api/xhs/comments": platforms.xhs_comments,
+GET_ROUTES = {"/api/xhs/board": xhs_board, "/api/xhs/comments": platforms.xhs_comments,
               "/api/state": api_state, "/api/comments": api_comments, "/api/search": api_search,
               "/api/videotext": api_videotext, "/api/videocomments": api_videocomments, "/api/avatar": api_avatar,
               "/api/insights": api_insights, "/api/topics": api_topics_get, "/api/ideas": api_ideas,
@@ -4070,7 +4309,7 @@ GET_ROUTES = {"/api/xhs/comments": platforms.xhs_comments,
               "/api/an/report/export": api_an_report_export, "/api/brief": api_brief, "/api/setup": api_setup,
               "/api/opencli": platforms.read, "/api/opencli/status": platforms.status,
               "/api/opencli/snapshot": platforms.snapshots}
-POST_ROUTES = {"/api/xhs/sync": platforms.start_xhs_sync, "/api/xhs/reply": platforms.reply_xhs,
+POST_ROUTES = {"/api/xhs/seen": platforms.mark_xhs_seen, "/api/xhs/follow": platforms.follow_xhs, "/api/xhs/sync": platforms.start_xhs_sync, "/api/xhs/reply": platforms.reply_xhs,
                "/api/reply": api_reply, "/api/label": api_label, "/api/followup": api_followup,
                "/api/seen": api_seen, "/api/refresh": api_refresh, "/api/auth/begin": api_auth_begin,
                "/api/auth/complete": api_auth_complete, "/api/avatar/preview": api_voice_preview,

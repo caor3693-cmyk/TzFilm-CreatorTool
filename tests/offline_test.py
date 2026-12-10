@@ -887,12 +887,64 @@ PROMPTS.clear()
 ROUTE["radar"] = reply('{"summary":"未完成', finish="length")
 partial = run_task("radar", {"keywords": "AI", "days": 7, "n": 20})
 partial_report = server.api_an_report({"id": partial["report_id"]})
-check(partial["state"] == "done" and partial["cli_calls"] == 0 and partial["ai_calls"] == 1 and len(PROMPTS) == 1
+check(partial["state"] == "partial" and partial["cli_calls"] == 0 and partial["ai_calls"] == 1 and len(PROMPTS) == 1
       and "AI 汇总被截断" in partial_report["blocks"][0]["text"]
       and not any(block.get("ai") for block in partial_report["blocks"])
       and any(block["t"] == "stats" for block in partial_report["blocks"])
       and next(block for block in partial_report["blocks"] if block["t"] == "videos")["items"][0]["digest"] == "AI 赚钱｜普通人视角",
       "赛道雷达汇总被截断时仍保存统计和逐条提炼，不追加 AI 调用")
+rid = partial["report_id"]
+original_messages = PROMPTS[0]["messages"]
+brief = next(x["report"] for x in server.api_brief({})["reports"] if x["kind"] == "radar")
+check(partial_report["summary_state"] == "partial" and partial_report["can_resume"] and not brief["points"]
+      and brief["summary_state"] == "partial" and "AI 汇总待补" in server.api_an_report_export({"id": rid})["markdown"]
+      and "radar_input" not in partial_report and json.loads(partial["summary_usage"])["finish"] == "length",
+      "待补状态进入简报、详情与导出，记录本次汇总用量，提示词只留在服务端")
+estimate = server.api_an_estimate({"kind": "radar", "params": {"resume_id": rid}})
+resume = estimate["params"]
+check(estimate["estimate"]["cli"] == 0 and estimate["estimate"]["ai"] == 1 and resume["thinking"] is False,
+      "只补原样本汇总时，明确估算零次采集、一次 AI")
+calls_before = len(CALLS)
+saved_setting = server.settings_get()["deep_thinking"]
+server.api_settings_save({"deep_thinking": True})
+server.db.execute("UPDATE search_cache SET ts=ts-86400")
+server.db.execute("UPDATE cm_cache SET ts=ts-86400*4")
+ROUTE["radar"] = reply("这不是 json")
+PROMPTS.clear()
+with patch.object(server, "search_videos", side_effect=AssertionError("补汇总访问搜索")), \
+     patch.object(server, "comments_light", side_effect=AssertionError("补汇总访问评论")), \
+     patch.object(server, "digests_for", side_effect=AssertionError("补汇总重新提炼")):
+    again = run_task("radar", resume)
+check(again["state"] == "partial" and again["report_id"] == rid and again["ai_calls"] == 1
+      and server.api_an_report({"id": rid})["ai_calls"] == 2 and len(PROMPTS) == 1 and PROMPTS[0]["messages"] == original_messages
+      and PROMPTS[0]["thinking"]["type"] == "disabled" and server.settings_get()["deep_thinking"] is True,
+      "缓存过期仍用原输入。再次失败保留同一份报告，按次记账，补汇总不影响全局思考开关")
+check(isinstance(run_task("radar", resume), tuple), "旧的费用确认不能再启动一次付费补汇总")
+resume = server.api_an_estimate({"kind": "radar", "params": {"resume_id": rid, "thinking": True}})["params"]
+entered, release = threading.Event(), threading.Event()
+def paused_summary(payload):
+    entered.set()
+    release.wait(5)
+    return successful_radar_response
+ROUTE["radar"] = paused_summary
+PROMPTS.clear()
+running = run_task("radar", resume, wait=False)
+check(entered.wait(3) and server.api_an_start({"kind": "radar", "params": resume, "confirmed": True})[0] == 409
+      and server.api_an_report_delete({"id": rid})[0] == 409, "汇总中重复点击或并发删除均不会再发请求或丢样本")
+release.set()
+for _ in range(200):
+    if not server.analysis_jobs.live():
+        break
+    time.sleep(0.02)
+recovered = server.api_an_report({"id": rid})
+check(recovered["summary_state"] == "complete" and not recovered["can_resume"] and recovered["videos"] == partial_report["videos"]
+      and recovered["ts"] == partial_report["ts"] and recovered["ai_calls"] == 3 and len(CALLS) == calls_before
+      and len(PROMPTS) == 1 and PROMPTS[0]["messages"] == original_messages and PROMPTS[0]["thinking"]["type"] == "enabled"
+      and server.db.one("SELECT state FROM an_tasks WHERE id=?", (running["id"],))[0] == "done",
+      "同一报告补全，原样本和采集时间保留，费用累计三次，删除私有汇总输入")
+server.api_settings_save({"deep_thinking": saved_setting})
+server.db.execute("UPDATE search_cache SET ts=ts+86400")
+server.db.execute("UPDATE cm_cache SET ts=ts+86400*4")
 PROMPTS.clear()
 ROUTE["radar"] = successful_radar_response
 next_radar = run_task("radar", {"keywords": "AI", "days": 7, "n": 20})
@@ -901,10 +953,10 @@ check(next_radar["state"] == "done" and len(PROMPTS) == 1
       "下次汇总继续对照最近一份有话题的报告")
 ROUTE["radar"] = reply("这不是 json")
 t = run_task("radar", {"keywords": "AI", "days": 7, "n": 20})
-check(t["state"] == "error" and "json" in t["err"] and "没有自动重试" in t["err"] and t["report_id"] is None, "AI 返回的不是 json：任务报错（中文提示），不存报告，不重试")
+check(t["state"] == "partial" and "json" in t["err"] and t["report_id"], "AI 格式出错仍保留原样本报告，记录错误原因")
 ROUTE["radar"] = reply("余额不足", status=402)
 t = run_task("radar", {"keywords": "AI", "days": 7, "n": 20})
-check(t["state"] == "error" and "余额不足" in t["err"], "DeepSeek 报余额不足：原样提示")
+check(t["state"] == "partial" and t["report_id"] and "余额不足" in t["err"], "DeepSeek 报余额不足：原样提示")
 HOLD = threading.Event()
 ROUTE["radar"] = lambda p: (HOLD.wait(5), J({"summary": "x"}))[1]
 r = server.api_an_start({"kind": "radar", "params": {"keywords": "AI", "days": 7, "n": 20}, "confirmed": True})
@@ -1009,8 +1061,9 @@ mp = PROMPTS[0]["messages"][1]["content"]
 check("观众的提问（编号｜作品｜[点赞] 正文｜是否已回）" in mp and "小明" not in mp and "老李" not in mp, "发给 AI 的自家评论同样不带昵称")
 br = server.api_brief({})
 check({r["kind"] for r in br["reports"]} == {"radar", "bench", "mine", "pulse"} and all(r["report"] for r in br["reports"])
-      and [r for r in br["reports"] if r["kind"] == "radar"][0]["report"]["points_title"] in ("大家都在讲什么", "同质化程度"),
-      "首页简报：四类分析各带最近一份报告的要点")
+      and next(r["report"] for r in br["reports"] if r["kind"] == "radar")["summary_state"] == "partial"
+      and all(r["report"]["points_title"] for r in br["reports"] if r["kind"] != "radar"),
+      "首页简报展示各类最近报告，雷达汇总待补时单独说明")
 # 这两个页面改过名：库里早先按旧名字存下的报告不改，给出去（接口、导出的 Markdown、文件名）时换成新名字
 old_blob = json.dumps({"blocks": [{"t": "note", "text": "旧报告"}], "videos": {}}, ensure_ascii=False)
 old_ids = [server.db.execute("INSERT INTO an_reports(kind, key, title, ts, params, data, cli_calls, ai_calls) VALUES(?,?,?,?,?,?,0,0)",
@@ -1030,8 +1083,13 @@ for i in old_ids:
 server.api_an_report_delete({"id": rep["id"]})
 check(server.api_an_report({"id": rep["id"]})[0] == 404, "报告可以删")
 server.db.execute("INSERT INTO an_tasks(kind, params, state, label, created) VALUES('radar', '{}', 'running', 'x', 1)")
+restart_report = server.db.one("SELECT id FROM an_reports WHERE radar_input IS NOT NULL LIMIT 1")[0]
+restart_task = server.db.execute("INSERT INTO an_tasks(kind,params,state,report_id) VALUES('radar','{}','running',?)", (restart_report,))
 server.analysis_jobs.start()
 check(server.db.one("SELECT state, err FROM an_tasks WHERE created=1")["err"] == "看板重启了，这次没跑完", "看板重启时，上次没跑完的任务会被标出来")
+check(server.db.one("SELECT state,report_id FROM an_tasks WHERE id=?", (restart_task,))[:] == ("partial", restart_report)
+      and server.api_an_estimate({"kind": "radar", "params": {"resume_id": restart_report}})["estimate"]["cli"] == 0,
+      "重启时已落盘的样本仍能估算并补汇总")
 server.api_settings_ai({"key": KEY})
 
 actual_save = server.Task.save

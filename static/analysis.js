@@ -29,8 +29,9 @@ const AN = (() => {
   const FLOW = ['估算', '确认', '运行', '出报告'];
   const flowHtml = (at) => `<ol class="flow" aria-label="一次分析的四步">${FLOW.map((n, i) => `<li class="${i < at ? 'done' : i === at ? 'on' : ''}"${i === at ? ' aria-current="step"' : ''}><i>${i < at ? '✓' : i + 1}</i><span>${n}</span></li>`).join('')}</ol>`;
   async function launch(kind, params) {
+    if (platformViews.xhsActive()) params.platform = 'xiaohongshu';
     const siteName = params.platform === 'xiaohongshu' ? '小红书' : '抖音';
-    const name = esc(kindName(kind));
+    const name = params.resume_id ? '用原样本补汇总' : esc(kindName(kind));
     showModal(`${flowHtml(0)}<h3>${name}：正在估算这次要用多少</h3>${skel(3)}<div class="modal-actions"><button type="button" class="btn ghost" data-close>先不跑</button></div>`);
     let r;
     try { r = await api('/api/an/estimate', { kind, params }); } catch (e) {
@@ -53,7 +54,8 @@ const AN = (() => {
       ev.target.disabled = true;
       ev.target.textContent = '正在开始…';
       try {
-        await api('/api/an/start', { kind, params: r.params, confirmed: true });
+        const started = await api('/api/an/start', { kind, params: r.params, confirmed: true });
+        if (!ST.live.some((task) => task.id === started.task.id)) ST.live.push(started.task);
         closeModal();
         toast('已开始。进度就在这一页，跑完会提醒你', 'accent');
         track();
@@ -75,18 +77,20 @@ const AN = (() => {
     for (const id of gone) {
       const t = r.recent.find((x) => x.id === id);
       if (!t || !sameScope(t, t.kind)) continue;
-      if (t.state === 'done') {
+      if (t.state === 'done' || t.state === 'partial') {
         ST.rid[t.kind] = t.report_id;
+        ST.rep[t.kind] = null;
         await loadReports(t.kind);
-        if (TAB === t.kind) { toast(`${kindName(t.kind)}跑完了，报告就在下面`, 'accent'); toReport(t.kind); }
-        else toast(`${kindName(t.kind)}跑完了`, 'accent', ['看报告', () => switchTab(t.kind)]);
+        const message = t.state === 'partial' ? '样本已保存，AI 汇总待补' : kindName(t.kind) + '跑完了';
+        if (TAB === t.kind) { toast(`${message}，报告就在下面`, 'accent'); toReport(t.kind); }
+        else toast(message, 'accent', ['看报告', () => switchTab(t.kind)]);
       }
       if (t.state === 'error') toast(`${kindName(t.kind)}没跑完：${t.err}`, 'bad');
     }
     if (pages.includes(TAB)) TAB === 'brief' ? renderBrief() : renderKind(TAB, true);
     if (r.live.length) ST.timer = setTimeout(track, 1500);
   }
-  const sameScope = (t, kind) => t.kind === kind && (kind !== 'mine' || (t.params?.platform === 'xiaohongshu') === platformViews.xhsActive());
+  const sameScope = (t, kind) => t.kind === kind && (t.params?.platform === 'xiaohongshu') === platformViews.xhsActive();
   function taskHtml(kind) {
     const t = ST.live.find((x) => sameScope(x, kind));
     if (t) {
@@ -102,7 +106,7 @@ const AN = (() => {
     const newest = (ST.reports[kind] || [])[0];
     if (last && last.state === 'error' && (!newest || last.finished > newest.ts)) {
       const next = kind === 'radar' && last.err?.includes('回答太长被截断')
-        ? '在设置里关闭「汇总时开深度思考」，再用原条件估算。未过期的缓存会复用。'
+        ? '这次旧任务没有保存汇总输入。可用原条件重新估算，先查看还需调用几次。'
         : '改一下上面的内容，再点「估算并开始」重来';
       return `<div class="task err" role="status"><div class="task-now"><b>上一次没跑完</b><span>${esc(last.err || '')}</span></div>
         <div class="task-meta"><div class="rp-meta">${metaRow(usage(last))}</div><span class="spacer"></span><span class="dim">${esc(next)}</span></div></div>`;
@@ -116,23 +120,21 @@ const AN = (() => {
 
   /* ---------- 四个分析页：上面发起，下面看报告 ---------- */
   async function loadReports(kind) {
-    const scope = kind === 'mine' && platformViews.xhsActive() ? 'xiaohongshu' : 'douyin';
-    if (kind === 'mine' && ST.mineScope !== scope) {
-      ST.mineScope = scope; ST.rid.mine = null; ST.rep.mine = null; ST.reports.mine = [];
-    }
+    const scope = platformViews.xhsActive() ? 'xiaohongshu' : 'douyin';
     ST.loading[kind] = !ST.rep[kind];
     if (ST.loading[kind] && TAB === kind) renderKind(kind, true);
     try {
       const result = await api('/api/an/reports?kind=' + kind + '&platform=' + scope);
-      if (kind === 'mine' && ST.mineScope !== scope) return;
+      if (platformViews.xhsActive() !== (scope === 'xiaohongshu')) return;
       ST.reports[kind] = result.reports;
     } catch (_) { ST.reports[kind] = ST.reports[kind] || []; }
     const list = ST.reports[kind];
     if (!list.some((r) => r.id === ST.rid[kind])) ST.rid[kind] = list.length ? list[0].id : null;
-    if (ST.rid[kind] && (!ST.rep[kind] || ST.rep[kind].id !== ST.rid[kind])) {
+    const selected = list.find((r) => r.id === ST.rid[kind]);
+    if (selected && (!ST.rep[kind] || ST.rep[kind].id !== selected.id || ST.rep[kind].summary_state !== selected.summary_state || ST.rep[kind].ai_calls !== selected.ai_calls)) {
       try {
         const rep = await api('/api/an/report?id=' + ST.rid[kind]);
-        if (rep.id !== ST.rid[kind] || (kind === 'mine' && ST.mineScope !== scope)) return;
+        if (rep.id !== ST.rid[kind] || (platformViews.xhsActive() !== (scope === 'xiaohongshu'))) return;
         ST.rep[kind] = rep;
       } catch (_) { ST.rep[kind] = null; }
     }
@@ -140,14 +142,22 @@ const AN = (() => {
     ST.loading[kind] = false;
     if (TAB === kind) renderKind(kind, true);
   }
+  const description = kind => platformViews.xhsActive() ? ({
+    radar:'按关键词查找近期高赞笔记，整理主题、观众提问和来源。',
+    bench:'对照所选笔记的正文、互动和评论，找出值得借鉴的做法。',
+    pulse:'按设置中的关键词抽样小红书笔记，查看各类话题的关注度。',
+    mine:'根据已同步的笔记评论和作者回复，整理观众画像、常见问题和选题。'
+  }[kind]) : KIND[kind].lede;
   function formHtml(kind) {
-    const go = '<button class="btn primary" type="submit">估算并开始</button>';
+    const mode = platformViews.xhsActive() && kind !== 'mine' ? '<label>分析方式<select name="xhs-mode"><option value="local">样本统计</option><option value="deepseek">统计 + AI 归纳</option></select></label>' : '';
+    const go = mode + '<button class="btn primary" type="submit">估算并开始</button>';
     if (kind === 'radar') {
       return `<label class="grow">赛道关键词（可以填几个，用空格或逗号隔开）<input type="text" class="field" name="keywords" maxlength="100" placeholder="比如：AI　或者　AI 工具, AI 副业" autocomplete="off" required></label>
         <label>时间<select name="days"><option value="7">近 7 天</option><option value="1">近 1 天</option></select></label>
         <label>样本<select name="n"><option value="10">10 条</option><option value="20">20 条</option><option value="30" selected>30 条</option><option value="45">45 条</option><option value="60">60 条</option></select></label>
         ${go}`;
     }
+    if (kind === 'bench' && platformViews.xhsActive()) return `<label class="grow">对标笔记（最多 5 篇）<input class="field" name="links" maxlength="6000" placeholder="粘贴小红书网页版笔记链接，或从选题库选择"></label>${go}`;
     if (kind === 'bench') {
       return `<label class="grow">对标视频（粘贴别人视频的抖音链接或视频 ID，几条就用空格隔开；也可以在下面从选题库里点）<input type="text" class="field" name="links" maxlength="1500" placeholder="https://www.douyin.com/video/7000…" autocomplete="off"></label>
         ${go}`;
@@ -162,13 +172,13 @@ const AN = (() => {
   function renderKind(kind, keepForm) {
     const el = $('#an-' + kind);
     const list = ST.reports[kind] || [];
-    const histRows = list.map((r) => `<div class="li"><button type="button" class="hist-btn ${r.id === ST.rid[kind] ? 'on' : ''}" data-rid="${r.id}"${r.id === ST.rid[kind] ? ' aria-current="true"' : ''}>${esc(showTitle(r.title))}<br><span class="dim">${fmtTime(r.ts)}　${r.ai_calls ? esc(money(r.cost) || 'AI ' + r.ai_calls + ' 次') : '没有用 AI'}</span></button></div>`);
+    const histRows = list.map((r) => `<div class="li"><button type="button" class="hist-btn ${r.id === ST.rid[kind] ? 'on' : ''}" data-rid="${r.id}"${r.id === ST.rid[kind] ? ' aria-current="true"' : ''}>${esc(showTitle(r.title))}${r.summary_state === 'partial' ? ' · 汇总待补' : ''}<br><span class="dim">${fmtTime(r.ts)}　${r.ai_calls ? esc(money(r.cost) || 'AI ' + r.ai_calls + ' 次') : '没有用 AI'}</span></button></div>`);
     const cur = list.findIndex((r) => r.id === ST.rid[kind]);
     const hist = cur >= 3 ? histRows.join('') : fold(histRows, 3);   // 正在看的那份排在第 4 位以后时不折，免得找不到
     if (!keepForm || !$('.an-form', el)) {
       el.innerHTML = `<div class="an-top">
           <div class="an-launch">
-            <p class="an-lede">${esc(kind === 'mine' && platformViews.xhsActive() ? '根据小红书笔记的评论和作者回复，整理观众画像、常见问题和选题建议。' : KIND[kind].lede)}</p>
+            <p class="an-lede">${esc(description(kind))}</p>
             <form class="an-form" data-kind="${kind}">${formHtml(kind)}</form>
             <div class="an-picks" id="an-picks-${kind}"></div>
             <div id="an-task-${kind}"></div>
@@ -202,7 +212,12 @@ const AN = (() => {
   function paramsOf(form) {
     const kind = form.dataset.kind, f = new FormData(form);
     if (kind === 'radar') return { keywords: String(f.get('keywords') || ''), days: f.get('days'), n: f.get('n') };
-    if (kind === 'bench') return { vids: String(f.get('links') || '').split(/[\s,，]+/).filter(Boolean).concat([...ST.picks]) };
+    if (kind === 'bench') {
+      const value = String(f.get('links') || '');
+      const links = platformViews.xhsActive() && value.includes('https://')
+        ? (value.match(/https:\/\/[^\s，,]+/g) || []) : value.split(/[\s,，]+/).filter(Boolean);
+      return {vids: links.concat([...ST.picks])};
+    }
     return {};
   }
 
@@ -270,7 +285,7 @@ const AN = (() => {
           <div style="min-width:0"><div class="t" title="${esc(v.title || '')}">${esc(v.title || '视频 ' + i.vid.slice(-6))}</div>
             <div class="m">${metaRow([esc(v.author || '未知作者'), v.likes != null ? fmtWan(v.likes) + ' 赞' : '', v.ctime ? fmtDay(v.ctime) : ''])}</div>
             ${i.digest ? `<div class="g" title="${esc(i.digest)}">${esc(i.digest)}</div>` : ''}</div>
-          <div class="a"><button type="button" class="link" data-act="save">${saved.has(i.vid) ? '已收藏' : '收藏'}</button><button type="button" class="link" data-act="bench">做对标分析</button><button type="button" class="link" data-act="vc">分析评论区</button>${link ? `<a class="link quiet" href="${esc(link)}" target="_blank" rel="noopener noreferrer">在抖音打开</a>` : ''}</div></div>`;
+          <div class="a"><button type="button" class="link" data-act="save">${saved.has(i.vid) ? '已收藏' : '收藏'}</button><button type="button" class="link" data-act="bench">做对标分析</button><button type="button" class="link" data-act="vc">分析评论区</button>${link ? `<a class="link quiet" href="${esc(link)}" target="_blank" rel="noopener noreferrer">在${platformViews.xhsActive() ? '小红书' : '抖音'}打开</a>` : ''}</div></div>`;
       }), 6)}</div>`, 'wide');
     }
     return '';
@@ -282,8 +297,10 @@ const AN = (() => {
       const x = SRC(b);
       return `<button type="button" class="toc-i" data-toc="${ids[i]}"><span>${esc(blockName(b))}</span>${x && x[0] === 'ai' ? '<small>AI</small>' : ''}</button>`;
     }).join('');
-    return `<div class="rp-head"><div><h2>${esc(showTitle(rep.title))}</h2><div class="rp-meta">${metaRow([fmtTime(rep.ts), ...usage(rep), rep.models ? esc(rep.models) : ''])}</div></div>
-        <div class="rp-tools"><button type="button" class="btn ghost sm" data-act="rp-export">导出 Markdown</button><button type="button" class="btn ghost sm" data-act="rp-del">删掉这份</button></div></div>
+    const retry = rep.can_resume && !ST.live.some((t) => sameScope(t, 'radar'))
+      ? '<label class="chk"><input type="checkbox" data-resume-think>本次补汇总开启深度思考</label><button type="button" class="btn primary sm" data-act="rp-resume">用原样本补汇总</button>' : '';
+    return `<div class="rp-head"><div><h2>${esc(showTitle(rep.title))}${rep.summary_state === 'partial' ? ' · 样本已保存，汇总待补' : ''}</h2><div class="rp-meta">${metaRow([fmtTime(rep.ts), ...usage(rep), rep.models ? esc(rep.models) : ''])}</div></div>
+        <div class="rp-tools">${retry}<button type="button" class="btn ghost sm" data-act="rp-export">导出 Markdown</button><button type="button" class="btn ghost sm" data-act="rp-del">删掉这份</button></div></div>
       <div class="rp-world" id="rpw-${rep.id}"></div>
       <div class="rp-body">
         <nav class="rp-toc" aria-label="这份报告的目录"><h4>目录</h4>${toc}<p class="note">带「AI」的是模型归纳的，其余是评论原话或本机数出来的。</p></nav>
@@ -310,17 +327,20 @@ const AN = (() => {
     const el = $('#brief-root');
     if (!el._h) el.innerHTML = skel(4);
     let b;
-    try { b = await api('/api/brief'); } catch (e) { el._h = ''; el.innerHTML = emptyBox('报告要点没拿到', esc(e.message), [['再试一次', 'retry-brief']]); return; }
-    if (TAB !== 'brief') return;
-    const q = S ? sumAuto('unanswered') : 0, n = S ? sumAuto('new') : 0, f = S ? S.followups.length : 0;
+    const xhs = platformViews.xhsActive();
+    try { b = await api('/api/brief?platform=' + (xhs ? 'xiaohongshu' : 'douyin')); } catch (e) { el._h = ''; el.innerHTML = emptyBox('报告要点没拿到', esc(e.message), [['再试一次', 'retry-brief']]); return; }
+    if (TAB !== 'brief' || xhs !== platformViews.xhsActive()) return;
+    const data = window.DY.state();
+    const q = window.DY.sumAuto('unanswered'), n = window.DY.sumAuto('new'), f = data?.followups.length || 0;
     const has = b.reports.filter((r) => r.report);
-    const hello = q ? `有 <em>${fmtInt(q)}</em> 个提问等你回` : '评论区的提问都回完了';
+    const hello = xhs ? ('已同步 <em>' + fmtInt(data?.works.length || 0) + '</em> 篇笔记') : q ? `有 <em>${fmtInt(q)}</em> 个提问等你回` : '评论区的提问都回完了';
     const tail = has.length ? `，手上有 ${has.length} 份分析报告可以看。` : '。还没有分析报告，先跑一次赛道雷达看看。';
-    const su = ST.setup, left = su && !su.done ? ['cli', 'login'].filter((k) => !su.steps[k]).length : 0;
+    const su = xhs ? null : ST.setup, left = su && !su.done ? ['cli', 'login'].filter((k) => !su.steps[k]).length : 0;
     const cards = b.reports.map((r) => {
       const live = b.live.find((t) => t.kind === r.kind), rep = r.report, name = esc(kindName(r.kind));
-      const acts = `<div class="acts"><button type="button" class="btn ghost sm" data-go="${r.kind}">${rep ? '看完整报告' : '去跑一次'}</button>${live ? `<span class="dim" role="status">正在跑：${esc(live.label)}</span>` : ''}</div>`;
-      if (!rep) return `<article class="brief-card none"><h3>${name}</h3><p class="note">${esc(KIND[r.kind].lede)}</p>${acts}</article>`;
+      const acts = `<div class="acts"><button type="button" class="btn ghost sm" data-go="${r.kind}" data-report-id="${rep ? rep.id : ''}">${rep ? (rep.summary_state === 'partial' ? '看已保存的样本' : '看完整报告') : '去跑一次'}</button>${live ? `<span class="dim" role="status">正在跑：${esc(live.label)}</span>` : ''}</div>`;
+      if (!rep) return `<article class="brief-card none"><h3>${name}</h3><p class="note">${esc(description(r.kind))}</p>${acts}</article>`;
+      if (rep.summary_state === 'partial') return `<article class="brief-card"><h3>${name}</h3><p>${esc(showTitle(rep.title))}</p><p class="note">样本已保存，话题归纳和选题建议待补。</p>${acts}</article>`;
       return `<article class="brief-card"><h3>${name}<span class="ai-tag">${fmtTime(rep.ts)}</span></h3>
         ${rep.lead ? `<p class="lead">${rep.suggestions.length ? '<span class="src ai">AI 归纳</span>' : ''}${esc(rep.lead)}</p>` : `<p class="note">${esc(showTitle(rep.title))}</p>`}
         ${rep.suggestions.length ? `<div class="label">AI 建议的选题</div><ul>${rep.suggestions.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>`
@@ -334,15 +354,15 @@ const AN = (() => {
         <li><b>${b.ai_ready ? '写一段「我的定位」' : '填 DeepSeek 的 key（可选）'}</b><span>${b.ai_ready ? '你是做什么内容的、讲给谁听。选题建议会按它来给。' : '填了才有 AI 归纳和选题建议；不填只有本机统计。'}</span><button type="button" class="btn ghost sm" data-act="settings">打开设置</button></li></ol></div>`;
     setHTML(el, `${left ? `<div class="banner"><span>还有 ${left} 步没配好，现在拿不到数据。</span><button type="button" class="btn primary sm" data-act="setup">继续配置</button></div>` : ''}<div class="brief-hero"><div class="brief-hello">${hello}${tail}</div></div>
       <div class="todo">
-        <button type="button" class="stat stat-link" data-go="overview"><div class="label">粉丝</div><div class="stat-value">${S && S.followers.current != null ? fmtInt(S.followers.current) : '—'}</div><div class="stat-sub">${S && S.followers.today != null ? '今天 ' + (S.followers.today === 0 ? '持平' : signed(S.followers.today)) : '今天的变化还在攒'}</div></button>
-        <button type="button" class="stat stat-link" data-todo="unreplied"><div class="label">待回复提问</div><div class="stat-value ${q ? 'hot' : ''}">${fmtInt(q)}</div><div class="stat-sub">最近 ${S ? S.recent_n : 5} 条作品，已去掉疑似批量</div></button>
-        <button type="button" class="stat stat-link" data-todo="new"><div class="label">新评论</div><div class="stat-value">${fmtInt(n)}</div><div class="stat-sub">自上次查看</div></button>
+        <button type="button" class="stat stat-link" data-go="overview"><div class="label">粉丝</div><div class="stat-value">${data?.followers.current != null ? fmtInt(data.followers.current) : '—'}</div><div class="stat-sub">${data?.followers.today != null ? '今天 ' + (data.followers.today === 0 ? '持平' : signed(data.followers.today)) : '今天的变化还在攒'}</div></button>
+        <button type="button" class="stat stat-link" data-todo="unreplied"><div class="label">待回复提问</div><div class="stat-value ${q ? 'hot' : ''}">${fmtInt(q)}</div><div class="stat-sub">${xhs ? '已同步的笔记评论' : '最近 ' + (S ? S.recent_n : 5) + ' 条作品，已去掉疑似批量'}</div></button>
+        <button type="button" class="stat stat-link" data-todo="new"><div class="label">新评论</div><div class="stat-value">${fmtInt(n)}</div><div class="stat-sub">${xhs ? '自上次标为已读' : '自上次查看'}</div></button>
         <button type="button" class="stat stat-link" data-todo="follow"><div class="label">待跟进</div><div class="stat-value">${fmtInt(f)}</div><div class="stat-sub">你标过要回头处理的评论</div></button>
       </div>
       <section class="points" id="brief-points" aria-labelledby="points-h">
         <header class="points-head"><h2 id="points-h">今日要点</h2>
           <p class="note">${b.ai_ready ? '四种分析各自最近的一份报告。每次开跑前都会先告诉你要花多少。' : '还没填 DeepSeek 的 key：分析只有本机统计，没有 AI 归纳和选题建议。<button type="button" class="link" data-act="settings">去设置里填</button>'}</p></header>
-        ${start}<div class="brief-grid">${cards}</div>
+        ${xhs ? '' : start}<div class="brief-grid">${cards}</div>
       </section>`);
     emit('dy:brief', { brief: b, q, n, f, reports: has.length, setup: su || null });
   }
@@ -353,7 +373,7 @@ const AN = (() => {
     DRAWER = null;
     showDrawer(`<h3>${esc(meta.title || '评论区分析')}</h3><p class="note">正在准备…</p>`);
     try {
-      const r = await api('/api/analysis/start', { ...meta, fresh: !!fresh });
+      const r = await api('/api/analysis/start', { ...meta, fresh: !!fresh, platform: platformViews.xhsActive() ? 'xiaohongshu' : 'douyin' });
       VC.vid = r.vid;
     } catch (e) {
       $('#drawer-body').innerHTML = `<h3>${esc(meta.title || '评论区分析')}</h3><p>${esc(e.message)}</p>`;
@@ -412,7 +432,7 @@ const AN = (() => {
     const list = vcComments();
     const words = f ? (f.type === 'word' ? [f.value] : ((a.topics.find((t) => t.name === f.value) || {}).words || [])) : [];
     $('#drawer-body').innerHTML = `<h3>${esc(s.title || '视频 ' + r.vid.slice(-6))}</h3>
-      <div class="rp-meta">${metaRow([s.author ? esc(s.author) : '', s.likes != null ? fmtWan(s.likes) + ' 赞' : '', `${fmtTime(s.ts)}拉的`, `最热的 ${fmtInt(s.fetched)} 条${s.total != null ? `，评论区共 ${fmtInt(s.total)} 条` : ''}`])}${link ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">在抖音打开</a>` : ''}</div>
+      <div class="rp-meta">${metaRow([s.author ? esc(s.author) : '', s.likes != null ? fmtWan(s.likes) + ' 赞' : '', `${fmtTime(s.ts)}拉的`, `最热的 ${fmtInt(s.fetched)} 条${s.total != null ? `，评论区共 ${fmtInt(s.total)} 条` : ''}`])}${link ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">在${platformViews.xhsActive() ? '小红书' : '抖音'}打开</a>` : ''}</div>
       ${s.note ? `<p class="flag">${esc(s.note)}</p>` : ''}
       <div class="vc-tools"><div class="seg" id="vc-set"><button type="button" data-s="general" class="${VC.set === 'general' ? 'on' : ''}">通用视角</button><button type="button" data-s="mine" class="${VC.set === 'mine' ? 'on' : ''}">用我的关心点看</button></div><span class="spacer"></span>
         <button type="button" class="link" data-act="bench">做对标分析</button><button type="button" class="link" data-act="export">导出 Markdown</button>${s.title ? '' : '<button type="button" class="link" data-act="rename">起个名字</button>'}<button type="button" class="link quiet" data-act="again">重新拉评论</button></div>
@@ -503,7 +523,7 @@ const AN = (() => {
     if (!form) return;
     e.preventDefault();
     const params = paramsOf(form);
-    if (form.dataset.kind === 'mine' && platformViews.xhsActive()) {
+    if (platformViews.xhsActive()) {
       params.platform = 'xiaohongshu'; params.local_only = form.elements['xhs-mode'].value === 'local';
     }
     launch(form.dataset.kind, params);
@@ -527,7 +547,13 @@ const AN = (() => {
       return;
     }
     const go = t.closest('[data-go]'), todo = t.closest('[data-todo]'), pick = t.closest('[data-pick]'), hist = t.closest('[data-rid]');
-    if (go) { switchTab(go.dataset.go); return; }
+    if (go) {
+      if (go.dataset.reportId) ST.rid[go.dataset.go] = Number(go.dataset.reportId);
+      switchTab(go.dataset.go); return;
+    }
+    if (todo && platformViews.xhsActive()) {
+      platformViews.gotoXhsFilter(todo.dataset.todo); return;
+    }
     if (todo) {
       const k = todo.dataset.todo;
       if (k === 'follow') { switchTab('overview'); setTimeout(() => $('#followups').scrollIntoView({ block: 'center' }), 80); } else $(`.stats .stat-link[data-goto="${k}"]`).click();
@@ -556,6 +582,7 @@ const AN = (() => {
       return;
     }
     if (!rp || !rep) return;
+    if (a === 'rp-resume') { launch('radar', { resume_id: rep.id, thinking: rp.querySelector('[data-resume-think]').checked }); return; }
     if (a === 'rp-export') exportMd('/api/an/report/export?id=' + rep.id, '导出报告');
     if (a === 'rp-del') {
       if (!armed(act, '再点一次，删掉这份报告')) return;
@@ -724,12 +751,16 @@ const AN = (() => {
   if (store.get('dy_rec', '0') === '1') document.documentElement.dataset.rec = '1';
   applyRec();
 
+  document.addEventListener('creator-platform', () => {
+    if (typeof prepareResearch === 'function') prepareResearch();
+    ST.rep = {}; ST.reports = {}; ST.rid = {}; ST.picks.clear(); ST.pickNames = {};
+    for (const kind of ['radar','bench','pulse','mine']) $('#an-' + kind).replaceChildren();
+    $('#brief-root').replaceChildren(); $('#brief-root')._h = '';
+  });
   function show(t) {
     if (t === 'brief') { renderBrief(); track(); if (!ST.setup) setup(); return; }
     if (!ST.settings) api('/api/settings').then((r) => { ST.settings = r; if (TAB === 'pulse') renderKind('pulse'); }).catch(() => {});
-    if (t === 'mine' && ST.mineScope !== (platformViews.xhsActive() ? 'xiaohongshu' : 'douyin')) {
-      ST.rep.mine = null; ST.reports.mine = []; renderKind(t, false);
-    } else renderKind(t, true);
+    renderKind(t, true);
     loadReports(t);
     if (t === 'bench' && typeof loadIdeas === 'function') loadIdeas().then(renderPicks);
     track();

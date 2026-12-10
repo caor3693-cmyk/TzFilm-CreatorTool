@@ -41,6 +41,17 @@ class PlatformAccounts:
 
     def _save_browser_snapshot(self, profile, platform, result):
         snapshot = {**result, "synced_at": int(time.time())}
+        account = (snapshot.get("account") or {}) if platform == "xiaohongshu" else {}
+        if account.get("id") and isinstance(account.get("followers"), int):
+            key = f"xhs:followers:{profile}:{account['id']}"
+            history = self._db.get(key) or []
+            point = [snapshot["synced_at"], account["followers"]]
+            if history and point[0] // 300 == history[-1][0] // 300:
+                history[-1] = point
+            else:
+                history.append(point)
+            snapshot["follower_history"] = history[-8640:]
+            self._db.set(key, snapshot["follower_history"])
         self._db.set(_browser_snapshot_key(profile, platform), snapshot)
         return snapshot
 
@@ -62,7 +73,7 @@ class PlatformAccounts:
             raise platform_bridge.BridgeError(502, "小红书返回的数据无法核对。")
         return rows[0]
 
-    def _run_xhs_sync(self, profile):
+    def _run_xhs_sync(self, profile, incremental=False):
         state_key = f"xhs:sync:{profile}"
         state = {"done": 0, "errors": {}, "started": int(time.time())}
         try:
@@ -80,10 +91,17 @@ class PlatformAccounts:
             self._db.set(state_key, state)
             # Zero comes from the creator's own note counters. Open each nonzero discussion to its end.
             pending = []
+            counts = {w["id"]: str(w.get("comments") or "0") if w.get("comments") is not None else None for w in works}
             for w in works:
                 if str(w.get("comments")) == "0" and not state.get("catalog_cached"):
                     self._db.set(_xhs_comments_key(profile, w["id"]), {"rows": [], "total": 0, "synced_at": int(time.time())})
                     state["done"] += 1
+                elif incremental and not state.get("catalog_cached") and counts[w["id"]] is not None:
+                    previous = self.xhs_snapshot(profile, w["id"])
+                    if previous.get("catalog_count") == counts[w["id"]] and time.time() - previous.get("synced_at", 0) < 86400:
+                        state["done"] += 1
+                    else:
+                        pending.append(w["id"])
                 else:
                     pending.append(w["id"])
             self._db.set(state_key, state)
@@ -100,7 +118,12 @@ class PlatformAccounts:
                     if data.get("error") or not isinstance(data.get("rows"), list):
                         state["errors"][iid] = data.get("error") or "这篇笔记未完成。"
                         continue
-                    self._db.set(_xhs_comments_key(profile, iid), {**data, "synced_at": int(time.time())})
+                    now = int(time.time())
+                    previous = self.xhs_snapshot(profile, iid)
+                    first_seen = {row["cid"]: row.get("first_seen", 0) for row in previous.get("rows", [])}
+                    for row in data["rows"]:
+                        row["first_seen"] = first_seen.get(row["cid"], now if previous else 0)
+                    self._db.set(_xhs_comments_key(profile, iid), {**data, "synced_at": now, "catalog_count": None if state.get("catalog_cached") else counts[iid]})
                     state["done"] += 1
                 self._db.set(state_key, state)
                 if any("要求验证" in msg for msg in state["errors"].values()):
@@ -114,18 +137,54 @@ class PlatformAccounts:
             finally:
                 self._sync_lock.release()
 
-    def start_xhs_sync(self, _body):
+    def start_xhs_sync(self, body):
         profile = self.preferred_profile()
         if self._is_demo() or not profile:
             return 409, {"message": "请先在平台接入中选好已登录的浏览器。"}
+        incremental = body.get("incremental") is True
+        previous = self._db.get(f"xhs:sync:{profile}") or {}
+        if incremental and time.time() - previous.get("finished", 0) < 240:
+            return {"running": self._sync_lock.locked()}
         if self._sync_lock.acquire(blocking=False):
             try:
                 self._db.set(f"xhs:sync:{profile}", {"done": 0, "started": int(time.time())})
-                threading.Thread(target=self._run_xhs_sync, args=(profile,), daemon=True).start()
+                threading.Thread(target=self._run_xhs_sync, args=(profile, incremental), daemon=True).start()
             except BaseException:
                 self._sync_lock.release()
                 raise
         return {"running": True}
+
+    def xhs_seen(self, profile):
+        return self._db.get(f"xhs:seen:{profile}") or {}
+
+    def mark_xhs_seen(self, body):
+        profile, iid = self.preferred_profile(), body.get("item")
+        if self._is_demo() or not profile or not any(w["id"] == iid for w in self.xhs_catalog(profile)):
+            return 400, {"message": "请先选择当前账号的笔记。"}
+        with self._db.transaction():
+            seen = self.xhs_seen(profile)
+            seen[iid] = self.xhs_snapshot(profile, iid).get("synced_at", 0)
+            self._db.set(f"xhs:seen:{profile}", seen)
+        return {"ok": True}
+
+    def xhs_followups(self, profile):
+        return self._db.get(f"xhs:follow:{profile}") or {}
+
+    def follow_xhs(self, body):
+        profile = self.preferred_profile()
+        iid, cid = body.get("item"), body.get("cid")
+        if self._is_demo() or not profile or not any(w["id"] == iid for w in self.xhs_catalog(profile)):
+            return 400, {"message": "请先选择当前账号的笔记。"}
+        if not any(row.get("cid") == cid for row in self.xhs_snapshot(profile, iid).get("rows", [])):
+            return 404, {"message": "当前笔记里没有这条评论。"}
+        with self._db.transaction():
+            saved = self.xhs_followups(profile)
+            if body.get("on") is True:
+                saved[cid] = iid
+            else:
+                saved.pop(cid, None)
+            self._db.set(f"xhs:follow:{profile}", saved)
+        return {"ok": True}
 
     def xhs_comments(self, qs):
         if self._is_demo():
@@ -142,7 +201,7 @@ class PlatformAccounts:
                             "total": data.get("total")}
         if iid and not selected:
             return 404, {"message": "当前账号没有这条笔记。"}
-        return {"notes": notes, **selected, "sync": self._db.get(f"xhs:sync:{profile}") or {}, "running": self._sync_lock.locked()}
+        return {"notes": notes, **selected, "followups": self.xhs_followups(profile), "sync": self._db.get(f"xhs:sync:{profile}") or {}, "running": self._sync_lock.locked()}
 
     def reply_xhs(self, b):
         profile = self.preferred_profile()

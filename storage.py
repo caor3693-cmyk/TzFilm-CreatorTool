@@ -56,7 +56,9 @@ CREATE TABLE IF NOT EXISTS search_cache (key TEXT PRIMARY KEY, ts INTEGER, data 
 CREATE TABLE IF NOT EXISTS cm_cache (vid TEXT PRIMARY KEY, ts INTEGER, data TEXT);
 """
 # 老库升级：只加列，不删不改。启动时自动补上。
-ADD_COLUMNS = [("comments", "uid", "TEXT"), ("works", "source_title", "TEXT")]
+ADD_COLUMNS = [("comments", "uid", "TEXT"), ("works", "source_title", "TEXT"),
+               ("an_reports", "summary_state", "TEXT NOT NULL DEFAULT ''"), ("an_reports", "radar_input", "TEXT"),
+               ("an_tasks", "summary_usage", "TEXT")]
 SEED_SNIPPETS = ["[耶]", "[爱心]", "[捂脸]", "[呲牙]", "感谢感谢", "哈哈哈"]
 
 
@@ -92,6 +94,16 @@ class Store:
                         columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
                         if column not in columns:
                             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+                            if table == "an_reports" and column == "summary_state":
+                                for report_id, data in connection.execute("SELECT id, data FROM an_reports WHERE kind='radar'"):
+                                    blocks = json.loads(data)["blocks"]
+                                    if any(b.get("text", "").startswith("AI 汇总被截断") for b in blocks):
+                                        state = "partial"
+                                    elif any(b["t"] == "bars" and b.get("ai") for b in blocks):
+                                        state = "complete"
+                                    else:
+                                        continue
+                                    connection.execute("UPDATE an_reports SET summary_state=? WHERE id=?", (state, report_id))
                     if not connection.execute("SELECT 1 FROM kv WHERE k='snippets_seeded'").fetchone():
                         now = int(time.time())
                         connection.executemany("INSERT OR IGNORE INTO snippets(text, ts) VALUES(?, ?)",

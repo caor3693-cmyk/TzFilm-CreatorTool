@@ -282,7 +282,7 @@ async function loadState() {
   emit('dy:state');
   const w = workById(ITEM);
   if (TAB === 'comments' && !platformViews.xhsActive() && w && w.polled && w.polled !== CPOLLED) loadComments(false);
-  notifyNew();
+  if (!platformViews.xhsActive()) notifyNew();
 }
 
 /* 看板重启后令牌会换，老页面的请求都会被拒。没在写回复就自动刷新一次；正在写就只提示，免得把字冲掉 */
@@ -299,6 +299,13 @@ function renderLive() {
   if (OFFLINE && STALE) { el.className = 'live bad'; tag.textContent = '断开'; txt.textContent = '看板重启过，刷新页面'; return; }
   if (OFFLINE) { el.className = 'live bad'; tag.textContent = '断开'; txt.textContent = '看板服务没连上'; return; }
   if (!S) return;
+  if (platformViews.xhsActive()) {
+    const ts = platformViews.boardData()?.poll.last_any, error = platformViews.boardError();
+    el.className = error ? 'live warn' : 'live';
+    tag.textContent = error ? '提醒' : ts ? 'LIVE' : '等待';
+    txt.textContent = error || (ts ? ago(ts) + '同步' : '正在读取小红书');
+    return;
+  }
   if (S.auth_needed) { el.className = 'live warn'; tag.textContent = '暂停'; txt.textContent = '要重新扫码登录'; return; }
   const ever = !!S.poll.last_any;   // 一次都还没同步过：不亮红色的 LIVE，照实说在等
   tag.textContent = ever ? 'LIVE' : '等待';
@@ -308,13 +315,19 @@ function renderLive() {
 }
 
 function renderHeader() {
-  const me = S.me || {};
+  const xhs = platformViews.xhsActive(), xdata = platformViews.boardData();
+  const me = (xhs ? xdata?.me : S.me) || {};
   $('#me-name').textContent = me.nickname || '抖音工作台';
   const av = safeUrl(me.avatar), img = $('#me-avatar');
   if (av) { if (img.getAttribute('src') !== av) img.src = av; img.hidden = false; $('#me-avatar-ph').hidden = true; }
   else $('#me-avatar-ph').textContent = (me.nickname || '我').slice(0, 1);
-  const fol = S.followers.current ?? me.followers;
+  const fol = xhs ? xdata?.followers.current : S.followers.current ?? me.followers;
   $('#me-sub').textContent = fol != null ? '粉丝 ' + fmtWan(fol) + ' 抖音工作台' : '抖音工作台';
+  if (xhs) {
+    img.hidden = true; $('#me-avatar-ph').hidden = false;
+    $('#me-name').textContent = me.nickname || '小红书';
+    $('#me-sub').textContent = (fol == null ? '' : '粉丝 ' + fmtWan(fol) + '　') + '小红书工作台';
+  }
   renderLive();
   $('#demo-chip').hidden = !S.demo;
   if (S.demo) document.documentElement.dataset.demo = '1'; else delete document.documentElement.dataset.demo;
@@ -335,10 +348,8 @@ function renderHeader() {
   $('#ro-calls').textContent = fmtInt(sys.calls_today) + ' 次';
   $('#ro-cli').textContent = sys.provider === 'opencli' ? 'OpenCLI' : sys.cli_version ? 'v' + sys.cli_version : '没找到';
   $('#ro-up').textContent = fmtSpan(S.now - sys.started);
-  const ib = $('#tab-badge-ideas');
-  ib.hidden = !S.ideas_n;
-  ib.textContent = S.ideas_n;
-  $('#lib-n').textContent = S.ideas_n;
+  const ib = $('#tab-badge-ideas'), count = xhs ? (researchScope === 'xiaohongshu' ? IDEAS.length : 0) : S.ideas_n;
+  ib.hidden = !count; ib.textContent = count; $('#lib-n').textContent = count;
   renderPageSub();
 }
 
@@ -355,8 +366,8 @@ function renderPageSub() {
   } else if (PURPOSE[TAB]) {
     sub = PURPOSE[TAB];
   }
-  $('#page-sub').textContent = platformViews.xhsActive() && ['comments', 'mine'].includes(TAB)
-    ? '小红书 · ' + (TAB === 'mine' ? '根据笔记下的评论和互动分析观众' : '笔记评论与楼中楼')
+  $('#page-sub').textContent = platformViews.xhsActive() && !['platforms','overview','brief'].includes(TAB)
+    ? '小红书 · ' + ({mine:'根据笔记下的评论和互动分析观众',comments:'笔记评论与楼中楼',research:'搜索笔记并收藏到选题库',bench:'对照笔记正文和评论',avatar:'平台能力'}[TAB] || sub)
     : sub && !['brief', 'overview', 'platforms'].includes(TAB) ? '抖音 · ' + sub : sub;
 }
 
@@ -368,6 +379,13 @@ function deltaChip(label, n, title) {
 }
 
 function renderOverview() {
+  if (platformViews.xhsActive()) {
+    const f = platformViews.boardData()?.followers;
+    setNum($('#kpi-followers'), f?.current);
+    $('#kpi-followers-sub').textContent = f?.today != null ? '今天 ' + signed(f.today) : '变化数据积累中';
+    if (f) renderFollowerChart();
+    return;
+  }
   const f = S.followers, me = S.me || {};
   setNum($('#kpi-followers'), f.current ?? me.followers);
   const chips = [];
@@ -398,12 +416,14 @@ function renderOverview() {
 }
 
 function renderFollowerChart(force) {
-  const el = $('#fol-chart'), f = S.followers;
+  const el = $('#fol-chart'), xhs = platformViews.xhsActive();
+  const f = xhs ? platformViews.boardData()?.followers : S.followers;
+  if (!f) return;
   const last = f.series.length ? f.series[f.series.length - 1] : [0, 0];
   const now = S.now || Math.floor(Date.now() / 1000);
-  const sig = [FOL_MODE, FOL_RANGE, Math.floor(now / 60), f.series.length, last[0], last[1], f.daily.length, el.clientWidth].join('|');
+  const sig = [xhs, FOL_MODE, FOL_RANGE, Math.floor(now / 60), f.series.length, last[0], last[1], f.daily.length, el.clientWidth].join('|');
   $('#fol-range').hidden = FOL_MODE !== 'line';
-  const since = f.since ? `从 ${fmtTime(f.since)} 开始记录，看板开着时每 10 分钟记一次。` : '看板开着时每 10 分钟记一次粉丝数。';
+  const since = xhs ? '每次成功刷新小红书目录时记录粉丝数。' : f.since ? `从 ${fmtTime(f.since)} 开始记录，看板开着时每 10 分钟记一次。` : '看板开着时每 10 分钟记一次粉丝数。';
   if (!force && el._sig === sig) return;
   el._sig = sig;
   if (FOL_MODE === 'daily') {
@@ -1313,9 +1333,25 @@ let RVIEW = 'results';
 const savedIds = () => new Set(IDEAS.map((i) => i.vid));
 const KIND_NAMES = { video: '视频', all: '综合', 'image-text': '图文', users: '用户' };
 
+let researchScope = '';
+function prepareResearch() {
+  const xhs = platformViews.xhsActive(), scope = xhs ? 'xiaohongshu' : 'douyin';
+  if (researchScope === scope) return;
+  researchScope = scope;
+  IDEAS = []; HIST = []; SR = { items: [] };
+  $('#s-results').replaceChildren(); $('#r-lib').replaceChildren(); $('#s-hist').replaceChildren();
+  $('#s-more').hidden = true; $('#s-q').value = '';
+  $('#s-kind option[value="users"]').hidden = xhs;
+  $('#s-kind').value = xhs ? 'all' : 'video';
+  $('#s-status').textContent = '使用当前' + (xhs ? '小红书' : '抖音') + '账号搜索，关键词可能出现在搜索记录中。';
+  $('#vc-input').placeholder = xhs ? '粘贴小红书网页版的完整笔记链接' : '粘贴抖音链接或作品 ID';
+  setRView('results');
+}
 async function loadIdeas() {
   try {
-    const r = await api('/api/ideas');
+    const scope = platformViews.xhsActive();
+    const r = await api('/api/ideas?platform=' + (scope ? 'xiaohongshu' : 'douyin'));
+    if (scope !== platformViews.xhsActive()) return;
     IDEAS = r.ideas;
     AN.setVcList(r.analyses || []);
     HIST = r.history;
@@ -1326,7 +1362,7 @@ async function loadIdeas() {
     const ib = $('#tab-badge-ideas');
     ib.hidden = !IDEAS.length;
     ib.textContent = IDEAS.length;
-    if (S) { S.ideas_n = IDEAS.length; renderPageSub(); }
+    if (S) { if (!scope) S.ideas_n = IDEAS.length; renderPageSub(); }
   } catch (e) { /* 下次再拉 */ }
 }
 function renderHist() {
@@ -1339,7 +1375,7 @@ function renderHist() {
 $('#s-hist').addEventListener('click', async (e) => {
   if (e.target.closest('[data-act="clear"]')) {
     if (!armed(e.target.closest('[data-act="clear"]'), '再点一次清空')) return;
-    await api('/api/searches', { clear: true });
+    await api('/api/searches', { clear: true, platform: platformViews.xhsActive() ? 'xiaohongshu' : 'douyin' });
     HIST = [];
     renderHist();
     return;
@@ -1371,13 +1407,16 @@ async function runSearch(more) {
   if (!q && !more) return;
   if (!more) SR = { kind: $('#s-kind').value, q, sort: $('#s-sort').value, time: $('#s-time').value, cursor: 0, search_id: '', items: [] };
   const params = new URLSearchParams({ kind: SR.kind, q: SR.q, sort: SR.sort, time: SR.time, cursor: SR.cursor || 0, search_id: SR.search_id || '' });
+  const current = SR, xhs = platformViews.xhsActive();
+  if (xhs) params.set('platform', 'xiaohongshu');
   setRView('results');
-  $('#s-status').textContent = '搜索中…（每次大约 5 秒）';
+  $('#s-status').textContent = xhs ? '正在搜索小红书笔记…' : '搜索中…（每次大约 5 秒）';
   $('#s-more').disabled = true;
   const btn = $('#s-form button[type="submit"]');
   btn.disabled = true;
   try {
     const r = await api('/api/search?' + params);
+    if (current !== SR || xhs !== platformViews.xhsActive()) return;
     SR.items = SR.items.concat(r.items);
     SR.cursor = r.cursor || 0;
     SR.search_id = r.search_id || '';
@@ -1386,7 +1425,7 @@ async function runSearch(more) {
     $('#s-status').textContent = `「${SR.q}」共 ${SR.items.length} 条${r.has_more ? '，还有更多' : ''}`;
     if (!more) loadIdeas();
   } catch (e) {
-    $('#s-status').textContent = e.message;
+    if (current === SR) $('#s-status').textContent = e.message;
   } finally {
     $('#s-more').disabled = false;
     btn.disabled = false;
@@ -1505,7 +1544,7 @@ $('#r-lib').addEventListener('change', async (e) => {
 $('#lib-export').addEventListener('click', exportIdeas);
 async function exportIdeas() {
   let r;
-  try { r = await api('/api/ideas/export'); } catch (e) { toast(e.message, 'bad'); return; }
+  try { r = await api('/api/ideas/export?platform=' + (platformViews.xhsActive() ? 'xiaohongshu' : 'douyin')); } catch (e) { toast(e.message, 'bad'); return; }
   if (!r.n) { toast('选题库还是空的'); return; }
   showModal(`<h3>导出选题库</h3>
     <div class="dim">共 ${r.n} 条。已经拿过的文字稿会一起带上，没拿过的不会为了导出去调接口。</div>
@@ -1549,9 +1588,9 @@ async function showVideoComments(it) {
   try {
     const r = await api('/api/videocomments?id=' + encodeURIComponent(it.id));
     const rows = r.comments.map((c) => `<div class="li"><div class="li-main"><div class="li-text">${emo(esc(tx(c.text)))}</div>
-      <div class="li-meta">${esc(nk(c.nick))}，${fmtTime(c.ctime)}</div></div><span class="dim num">♥ ${fmtInt(c.digg)}</span></div>`).join('');
+      <div class="li-meta">${esc(nk(c.nick))}，${c.ctime ? fmtTime(c.ctime) : ''}</div></div><span class="dim num">♥ ${fmtInt(c.digg)}</span></div>`).join('');
     showModal(`<h3>${esc(it.title || '评论')}</h3>
-      <div class="dim">评论共 ${fmtInt(r.total)} 下面是第一页里点赞最多的 ${r.comments.length} 条</div>
+      <div class="dim">${it.id?.startsWith('xhs-') ? '已读取 ' + r.comments.length + ' 条可见评论' : '评论共 ' + fmtInt(r.total) + '　下面是第一页里点赞最多的 ' + r.comments.length + ' 条'}</div>
       <div class="list" style="margin-top:10px">${rows || '<div class="empty">没有评论</div>'}</div>
       <div class="modal-actions"><button type="button" class="btn primary" data-close>关闭</button></div>`, { wide: true });
   } catch (e) {
@@ -1677,6 +1716,7 @@ renderNotifyBtn();
 
 function setDocTitle() {
   const n = S ? sumAuto('new') : 0;
+  if (platformViews.xhsActive()) { document.title = TITLES[TAB] + ' · 小红书工作台'; return; }
   document.title = (n ? `(${n}) ` : '') + (TITLES[TAB] || '') + ' · 抖音工作台';
 }
 function notifyNew() {
@@ -1729,9 +1769,10 @@ function showTab(t) {
     renderWorksNav();
     loadComments();
   }
-  if (t === 'research') loadIdeas();
+  if (t === 'research') { prepareResearch(); loadIdeas(); }
   if (AN.pages.includes(t)) AN.show(t);
-  if (t === 'avatar') loadAvatar();
+  if (t === 'avatar' && !platformViews.xhsActive()) loadAvatar();
+  if (S) renderHeader();
   if (t !== 'comments') window.scrollTo({ top: 0 });
   emit('dy:tab', t);
   setDocTitle();
@@ -1903,13 +1944,23 @@ document.addEventListener('keydown', (e) => {
 
 window.DY = {
   last: LAST, api, esc, setNum, emo, fmtInt, fmtWan, fmtTime, fmtDay, fmtClock, signed, safeUrl, store, toast,
-  state: () => S, tab: () => TAB, rec: REC, sumAuto, autoWorks, workName,
-  go: (t) => switchTab(t), openTopic: (name) => openTopic(name), login: () => startLogin(), titles: TITLES,
-  nk, tx, goComment: (item, cid, reply) => gotoComment(item, cid, reply),
+  state: () => platformViews.xhsActive() ? platformViews.boardData() : S, tab: () => TAB, rec: REC, workName,
+  autoWorks: () => platformViews.xhsActive() ? (platformViews.boardData()?.works || []) : autoWorks(),
+  sumAuto: k => platformViews.xhsActive() ? (platformViews.boardData()?.works || []).reduce((n,w) => n + (w[k] || 0), 0) : sumAuto(k),
+  go: (t) => switchTab(t), openTopic: (name) => platformViews.xhsActive() ? switchTab('mine') : openTopic(name), login: () => startLogin(), titles: TITLES,
+  nk, tx, goComment: (item, cid, reply) => platformViews.xhsActive() ? platformViews.gotoXhsComment(item,cid) : gotoComment(item, cid, reply),
 };
 const platformViews = createPlatformViews({
   $, $$, api, store, toast, esc, fmtInt, fmtTime, safeUrl, nk, tx, showModal, closeModal,
   state: () => S, tab: () => TAB, showTab, switchTab, loadState,
+});
+
+window.addEventListener('xhs-board-ready', () => {
+  if (!platformViews.xhsActive()) return;
+  if (S) renderHeader();
+  if (S && TAB === 'overview') renderOverview();
+  emit('dy:state');
+  if (TAB === 'brief') AN.show('brief');
 });
 
 /* 关于：开源许可、第三方声明、源码地址 */

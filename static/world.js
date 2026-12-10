@@ -249,7 +249,7 @@ export function init(c) {
 
   /* 里程表：每一位是一列 0–9，换数时整列滚到新的那一格（只动 transform）。位数变了才重搭 */
   function odo(el, value) {
-    if (!el || value == null) { if (el) put(el, '—'); return; }
+    if (!el || value == null) { if (el) { put(el, '—'); el._len = 0; } return; }
     const str = NF.format(value);
     if (el._len !== str.length) {
       el._len = str.length; el._v = null;
@@ -262,7 +262,7 @@ export function init(c) {
   const NF = new Intl.NumberFormat('zh-CN');
 
   function chart(series) {
-    if (!series || series.length < 2) return '<span class="w-chart-x"><span>走势还在攒数据：看板开着就会每 10 分钟记一次</span></span>';
+    if (!series || series.length < 2) return '<span class="w-chart-x"><span>相邻两次粉丝采样后显示走势</span></span>';
     const Wd = 520, Hh = 88, pad = 8;
     const xs = series.map((p) => p[0]), ys = series.map((p) => p[1]);
     const x0 = xs[0], x1 = xs[xs.length - 1];
@@ -281,7 +281,11 @@ export function init(c) {
   const CM = { by: {}, open: {}, polled: {}, busy: false, list: [], qs: [], seen: new Set(), ready: false };
   async function loadStream() {
     const S = D.state();
-    if (!S || CM.busy) return;
+    if (!S) return;
+    if (S.platform === 'xiaohongshu') {
+      CM.list = S.stream; CM.qs = S.questions; CM.ready = true; drawStream(); return;
+    }
+    if (CM.busy) return;
     const works = D.autoWorks().filter((w) => w.polled);
     const todo = works.filter((w) => CM.polled[w.item_id] !== w.polled);
     const keep = new Set(works.map((w) => w.item_id));
@@ -291,6 +295,7 @@ export function init(c) {
       for (const w of todo) {
         try {
           const r = await D.api('/api/comments?item=' + encodeURIComponent(w.item_id));
+          if (D.state()?.platform === 'xiaohongshu') return;
           const all = r.comments.filter((x) => !x.batchy && !x.is_me && !x.emoji_only).sort((a, b) => b.ctime - a.ctime);
           const pick = (x) => ({ cid: x.cid, item: w.item_id, nick: x.nick, text: x.text, ctime: x.ctime, q: !!x.is_q, open: !!x.is_q && !x.my_reply });
           CM.by[w.item_id] = all.slice(0, 40).map(pick);
@@ -310,7 +315,7 @@ export function init(c) {
     const S = D.state(), now = S ? S.now : Date.now() / 1000;
     const label = (c) => { const w = (S ? S.works : []).find((x) => x.item_id === c.item); return w ? D.workName(w) : ''; };
     const row = (c, cls) => `<button type="button" class="b-cm ${c.q ? 'q' : ''} ${cls}" data-cid="${esc(c.cid)}" data-item="${esc(c.item)}">
-        <span class="b-cm-m"><b>${esc(D.nk(c.nick))}</b><span>${agoMin(c.ctime, now)}</span>${c.q ? '<i>提问</i>' : ''}<span class="b-cm-w">${esc(label(c))}</span></span>
+        <span class="b-cm-m"><b>${esc(D.nk(c.nick))}</b><span>${c.ctime ? agoMin(c.ctime, now) : ''}</span>${c.q ? '<i>提问</i>' : ''}<span class="b-cm-w">${esc(label(c))}</span></span>
         <span class="b-cm-t">${D.emo(esc(D.tx(c.text).replace(/\s+/g, ' ').slice(0, 80)))}</span></button>`;
     /* 评论流：新来的那几条从上面飞进来；最多留 5 条，节点数不会越攒越多 */
     const top = CM.list.slice(0, 5), fresh = CM.ready ? new Set(top.filter((c) => !CM.seen.has(c.cid)).map((c) => c.cid)) : new Set();
@@ -323,10 +328,16 @@ export function init(c) {
     putHtml(B.qlist, qs.length ? qs.map((c) => row(c, '')).join('') : !fetched ? none('还没拉到评论。') : !CM.ready ? sk : Q ? none(`还有 ${fmtInt(Q)} 个提问没回，点上面那块去评论页看。`) : none('提问都回完了。'));
   }
 
+  let boardSite = '';
   function buildBoard() {
     const S = D.state();
     if (!board || !S || !DATA) return;
-    const su = DATA.setup;
+    const xhs = S.platform === 'xiaohongshu';
+    if (boardSite !== (S.platform || 'douyin')) {
+      boardSite = S.platform || 'douyin'; built = false; need = ''; lastFans = null; INS = null;
+      Object.assign(CM, {by:{},open:{},polled:{},list:[],qs:[],ready:false});
+    }
+    const su = xhs ? null : DATA.setup;
     const want = su && !su.done ? 'setup' : S.auth_needed ? 'login' : '';
     if (!want && built && need === '') { updateBoard(); return; }
     if (want && want === need && board._steps === JSON.stringify(su && su.steps)) return;
@@ -358,14 +369,14 @@ export function init(c) {
       main += slab({ cls: 'w-bar' + (i ? '' : ' lead'), act: 1, attrs: `data-b="bar${i}" hidden`, x: -780 + 125, y: 164 + i * 46, w: 250, h: 26, d: i ? 8 : 14, r: 9, html: '<i class="b-fill"></i>' })
         + `<button type="button" class="w-txt w-tl" data-b="tl${i}" tabindex="-1" aria-hidden="true" hidden style="transform:translate3d(${-780 + 272}px,${148 + i * 46}px,10px)"><span data-b="tn${i}"></span><em data-b="tv${i}"></em></button>`;   // 名字和条数也能点（键盘和读屏走左边那根条，这里不重复占一个 Tab 位）
     }
-    main += slab({ cls: 'w-stream', x: 510, y: -71, w: 540, h: 478, d: 24, r: 28, html: `${head('最新评论', 'cmAt')}<span class="b-list" data-b="stream"></span>` });
+    main += slab({ cls: 'w-stream', x: 510, y: -71, w: 540, h: 478, d: 24, r: 28, html: `${head(xhs ? '笔记评论' : '最新评论', 'cmAt')}<span class="b-list" data-b="stream"></span>` });
     main += slab({ cls: 'w-works', act: 1, attrs: 'data-go="comments"', x: 510, y: 287, w: 540, h: 190, d: 18, r: 24, html: `${head('作品评论', 'worksAt')}<span class="b-works" data-b="works"></span>` });
     const float = slab({ cls: 'w-ask', act: 1, attrs: 'data-todo="unreplied" data-b="ask"', x: 30, y: -232, z: 150, w: 300, h: 216, d: 44, r: 44,
         html: '<span class="w-ask-n" data-b="q"></span><span class="w-ask-t" data-b="qt"></span>' })
-      + slab({ cls: 'w-qlist', x: 30, y: 62, z: 150, w: 360, h: 332, d: 18, r: 24, html: `${head('最新的提问')}<span class="b-list" data-b="qlist"></span>` })
-      + slab({ cls: 'w-chip', act: 1, attrs: 'data-todo="new" data-b="chipNew"', x: -62, y: 268, z: 110, w: 172, h: 60, d: 12, r: 30, html: '新评论<b data-b="n"></b>' })
+      + slab({ cls: 'w-qlist', x: 30, y: 62, z: 150, w: 360, h: 332, d: 18, r: 24, html: `${head(xhs ? '观众提问' : '最新的提问')}<span class="b-list" data-b="qlist"></span>` })
+      + slab({ cls: 'w-chip', act: 1, attrs: 'data-todo="new" data-b="chipNew"', x: -62, y: 268, z: 110, w: 172, h: 60, d: 12, r: 30, html: '新评论' + '<b data-b="n"></b>' })
       + slab({ cls: 'w-chip', act: 1, attrs: 'data-todo="follow" data-b="chipFu"', x: 122, y: 268, z: 110, w: 172, h: 60, d: 12, r: 30, html: '待跟进<b data-b="fu"></b>' })
-      + slab({ cls: 'w-chip wide', act: 1, attrs: 'data-go="avatar"', x: 30, y: 342, z: 110, w: 356, h: 60, d: 12, r: 30, html: 'AI 分身<b data-b="avatar"></b>' });
+      + slab({ cls: 'w-chip wide', act: 1, attrs: xhs ? 'data-go="radar"' : 'data-go="avatar"', x: 30, y: 342, z: 110, w: 356, h: 60, d: 12, r: 30, html: (xhs ? '赛道雷达' : 'AI 分身') + '<b data-b="avatar"></b>' });
     built = true;
     board.shots = SHOTS.map((x) => x[1]);
     if (TV.on) board.shots[0] = WIDE_TV;
@@ -398,6 +409,7 @@ export function init(c) {
     put(B.fansAt, when('followers'));
     const sk = f.series.length + '|' + (f.series.length ? f.series[f.series.length - 1].join(',') : '');
     if (B.spark._k !== sk) { B.spark._k = sk; B.spark.innerHTML = chart(f.series.filter((p) => p[0] >= now - 86400)); }
+    const xhs = S.platform === 'xiaohongshu';
     const Q = D.sumAuto('unanswered'), N = D.sumAuto('new');
     const fetched = D.autoWorks().some((w) => w.polled);   // 一条评论都还没拉到的时候，不能把「0」说成「都回完了」
     put(B.q, fetched ? fmtInt(Q) : '—'); put(B.qt, !fetched ? '还没拉到评论' : Q ? '个提问等你回' : '提问都回完了');
@@ -405,13 +417,13 @@ export function init(c) {
     put(B.n, fetched ? fmtInt(N) : '—'); B.chipNew.classList.toggle('hot', N > 0);
     put(B.fu, fmtInt((S.followups || []).length));
     put(B.meta, [me.likes != null ? '获赞 ' + D.fmtWan(me.likes) : '', me.works != null ? '作品 ' + fmtInt(me.works) : ''].filter(Boolean).join('　'));
-    put(B.cmAt, when('comments'));
-    put(B.worksAt, '近 24 小时');
+    put(B.cmAt, xhs ? '已同步笔记' : when('comments'));
+    put(B.worksAt, xhs ? '笔记评论数' : '近 24 小时');
     const works = D.autoWorks().slice(0, 3);
     putHtml(B.works, works.length ? works.map((w) => { const g = w.grow; return `<span class="b-wk"><span>${esc(D.workName(w))}</span><b>${w.total == null ? '—' : fmtInt(w.total)}</b><em class="${g && g.d > 0 ? 'up' : ''}">${!g ? '—' : g.d === 0 ? '持平' : D.signed(g.d)}</em></span>`; }).join('') : '<span class="b-none">作品列表还没拉到。</span>');
     /* 观众关心点：条形只改 scaleX，数据一变就平滑过去 */
     const topics = INS ? INS.topics.filter((t) => t.n > 0).slice(0, 6) : [], max = Math.max(1, ...topics.map((t) => t.n));
-    put(B.topicsAt, INS ? `最近 7 天 ${fmtInt(INS.total)} 条评论，本机按关键词粗分` : '正在统计');
+    put(B.topicsAt, INS ? (xhs ? '已同步 ' : '最近 7 天 ') + `${fmtInt(INS.total)} 条评论，本机按关键词粗分` : '正在统计');
     for (let i = 0; i < 6; i++) {
       const t = topics[i], bar = B['bar' + i];
       bar.hidden = !t;
@@ -419,7 +431,7 @@ export function init(c) {
       B['tl' + i].hidden = !t; if (t) B['tl' + i].dataset.topic = t.name;
       if (t) { bar.dataset.topic = t.name; bar.setAttribute('aria-label', `${t.name}，${t.n} 条评论，点开看`); const w = (t.n / max).toFixed(3); if (bar._w !== w) { bar._w = w; bar.style.setProperty('--f', w); } }
     }
-    put(B.avatar, avatar ? avatar : '状态在「AI 分身」页');
+    put(B.avatar, xhs ? '搜索小红书笔记' : avatar ? avatar : '状态在「AI 分身」页');
     const off = !S.poll || !S.poll.last_any;
     put(B.live, off ? '还没同步到数据' : `LIVE　最近一次同步 ${agoMin(S.poll.last_any, now)}`);
     B.live.parentNode.classList.remove('off');
@@ -437,7 +449,7 @@ export function init(c) {
     put(B.clock, String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'));
     put(B.date, d.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' }));
     const S = D.state();
-    if (S && S.now - avatarAt > 600) {   // AI 分身的状态 10 分钟读一次本机存的（不调抖音接口）
+    if (S && S.platform !== 'xiaohongshu' && S.now - avatarAt > 600) {   // AI 分身的状态 10 分钟读一次本机存的（不调抖音接口）
       avatarAt = S.now;
       D.api('/api/avatar').then((a) => { const on = new Set((a && a.biz) || []); const names = Object.keys(SCN).filter((k) => on.has(k)).map((k) => SCN[k]); avatar = !(a && a.ts) || a.biz_err ? null : names.length === 3 ? '三个场景都开着' : names.length ? '开着：' + names.join('、') : '三个场景都关着'; }).catch(() => {});
     }
@@ -638,7 +650,9 @@ export function init(c) {
     if (detail) { DATA = detail; brief = detail.brief; }
     if (!DATA) return;
     buildBoard();
-    const r = await c.insights();
+    const site = D.state()?.platform;
+    const r = site === 'xiaohongshu' ? D.state().insights : await c.insights();
+    if (site !== D.state()?.platform) return;
     if (r && r !== INS) { INS = r; updateBoard(); }
     loadStream();
     c.wake();

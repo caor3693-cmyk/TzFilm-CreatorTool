@@ -129,7 +129,7 @@ class DeepSeek:
             return e.code, e.read(20000).decode("utf-8", "replace")
 
 
-    def chat(self, messages, max_tokens, json_mode=True, role="fast"):
+    def chat(self, messages, max_tokens, json_mode=True, role="fast", thinking=None):
         """调一次 DeepSeek（不重试）。成功返回 (结果, None)，失败返回 (None, 给用户看的中文提示)。
         role=fast 用普通对话模型、不开深度思考（省钱也快）；role=deep 是汇总那一步，模型和要不要深度思考都在设置里。"""
         if self._demo_key() is not None:
@@ -137,7 +137,7 @@ class DeepSeek:
         key, _src = self.key()
         if not key:
             return None, "还没设置 DeepSeek 的 key，先到「设置」里填"
-        think = role == "deep" and self._settings()["deep_thinking"]
+        think = role == "deep" and (self._settings()["deep_thinking"] if thinking is None else thinking)
         limit = AI_TIMEOUT if role == "fast" else AI_TIMEOUT_DEEP
         # Thinking tokens and the JSON answer share the same completion allowance.
         payload = {"model": self.model(role), "messages": messages, "max_tokens": max_tokens + (THINKING_TOKEN_ALLOWANCE if think else 0), "stream": False,
@@ -180,4 +180,5 @@ class DeepSeek:
         usage = {"prompt": to_int(u.get("prompt_tokens")) or 0, "completion": to_int(u.get("completion_tokens")) or 0,
                  "cache": hit}
         return {"content": content, "finish": choice.get("finish_reason") or "", "usage": usage,
+                "output_limit": payload["max_tokens"], "thinking": bool(think),
                 "model": str(env.get("model") or payload["model"])[:60], "ms": int((time.time() - t0) * 1000)}, None

@@ -91,8 +91,12 @@
         <button type="button" class="btn ghost sm" id="ask-card-toggle" hidden></button>
       </div>
       <section id="xhs-comments" class="view panel" hidden>
+        <div class="subtabs"><div class="seg" id="xhs-comment-filter" role="group" aria-label="评论筛选">
+          <button type="button" data-filter="all" class="on">按笔记</button><button type="button" data-filter="new">新评论</button>
+          <button type="button" data-filter="unreplied">待回复提问</button><button type="button" data-filter="follow">待跟进</button>
+        </div></div>
         <div class="composer-tools"><label class="grow">笔记 <select id="xhs-note" class="field"></select></label>
-          <button type="button" class="btn ghost sm" id="xhs-sync">同步全部评论</button></div>
+          <button type="button" id="xhs-seen" class="btn ghost sm">本篇标为已读</button><button type="button" class="btn ghost sm" id="xhs-sync">同步全部评论</button></div>
         <p id="xhs-progress" class="note" role="status"></p><div id="xhs-list"></div>
       </section>
       <section id="board-other" class="view" aria-live="polite" hidden>
@@ -286,6 +290,7 @@
 
       <!-- AI 分身 -->
       <section id="view-avatar" class="view">
+        <div class="panel xhs-avatar-note"><h2>AI 分身</h2><p>当前小红书接入没有提供分身人设与音色接口。可在「我的观众」根据已同步评论生成回复草稿。</p><button class="btn ghost sm" data-go="mine">我的观众</button></div>
         <div class="grid-2">
           <div class="panel first">
             <div class="panel-head"><h2>场景</h2><button type="button" class="btn ghost sm" id="av-reload">重新获取</button></div>

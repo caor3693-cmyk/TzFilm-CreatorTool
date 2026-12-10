@@ -52,7 +52,7 @@ async function readNoteManager() {
       const date = card.querySelector('.note-card__time')?.innerText;
       const counts = [...card.querySelectorAll('.note-card__stat')].map((el) => el.innerText.trim());
       const duration = card.firstElementChild?.innerText.trim();
-      rows.set(id, { id, title, date, duration: /^\d+:\d{2}(?::\d{2})?$/.test(duration) ? duration : null,
+      rows.set(id, { id, title, date, scheduled: card.innerText.includes('定时发布'), duration: /^\d+:\d{2}(?::\d{2})?$/.test(duration) ? duration : null,
         views: counts[0], comments: counts[1], likes: counts[2], collects: counts[3], shares: counts[4],
         url: 'https://creator.xiaohongshu.com/statistics/note-detail?noteId=' + id });
     }
@@ -81,6 +81,15 @@ cli({
   func: async (page) => {
     await page.goto('https://creator.xiaohongshu.com/new/note-manager');
     await ensureCollectorViewport(page);
-    return [await page.evaluate('(' + readNoteManager.toString() + ')()')];
+    const archive = await page.evaluate('(' + readNoteManager.toString() + ')()');
+    archive.account = await page.evaluate(async () => {
+      try {
+        const response = await fetch('/api/galaxy/creator/home/personal_info', { credentials: 'include' });
+        const info = (await response.json()).data;
+        return info?.name ? { name: info.name, id: info.user_id || info.red_id || info.name,
+          followers: info.fans_count != null && /^\d+$/.test(String(info.fans_count)) ? Number(info.fans_count) : null, likes: info.faved_count ?? null } : null;
+      } catch { return null; }
+    });
+    return [archive];
   },
 });
