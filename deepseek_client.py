@@ -22,6 +22,7 @@ AI_DEFAULT_DEEP_MODEL = "deepseek-v4-pro"
 AI_PRICES = {"deepseek-flash": (0.04, 2.0, 8.0), "deepseek-v4-pro": (0.30, 9.0, 27.0)}
 AI_ALIASES = {"deepseek-v4-flash": "deepseek-flash", "deepseek-v4-flash-vision-exp": "deepseek-flash"}
 AI_TIMEOUT = 60
+THINKING_TOKEN_ALLOWANCE = 8192
 AI_TIMEOUT_DEEP = 180     # 汇总那一步输入长、输出也长，给宽一点
 AI_ERRORS = {400: "请求格式不对", 401: "key 不对或者已经失效，到「设置」里重新填", 402: "DeepSeek 账户余额不足，先去充值",
              422: "请求参数不对（多半是模型名写错了）", 429: "请求太频繁，过一会儿再试", 500: "DeepSeek 服务器出错，过一会儿再试",
@@ -139,7 +140,7 @@ class DeepSeek:
         think = role == "deep" and self._settings()["deep_thinking"]
         limit = AI_TIMEOUT if role == "fast" else AI_TIMEOUT_DEEP
         # Thinking tokens and the JSON answer share the same completion allowance.
-        payload = {"model": self.model(role), "messages": messages, "max_tokens": max_tokens + (8192 if think else 0), "stream": False,
+        payload = {"model": self.model(role), "messages": messages, "max_tokens": max_tokens + (THINKING_TOKEN_ALLOWANCE if think else 0), "stream": False,
                    "thinking": {"type": "enabled" if think else "disabled"}}
         if not think:
             payload["temperature"] = 0.3

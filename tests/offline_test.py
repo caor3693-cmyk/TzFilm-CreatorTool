@@ -882,6 +882,23 @@ check("这期新冒出来的" in [b for b in rep2["blocks"] if b.get("title") ==
 md = server.api_an_report_export({"id": t["report_id"]})
 check(md["markdown"].startswith("# 赛道雷达：AI（近 7 天）") and "## 大家都在讲什么（AI 归纳）" in md["markdown"] and "⚠️ 涉及合作品牌「品牌A」" in md["markdown"]
       and "抖音接口 0 次，AI 1 次" in md["markdown"] and md["filename"].endswith(".md") and KEY not in md["markdown"], "报告能导出 Markdown，AI 写的部分有标注")
+successful_radar_response = ROUTE["radar"]
+PROMPTS.clear()
+ROUTE["radar"] = reply('{"summary":"未完成', finish="length")
+partial = run_task("radar", {"keywords": "AI", "days": 7, "n": 20})
+partial_report = server.api_an_report({"id": partial["report_id"]})
+check(partial["state"] == "done" and partial["cli_calls"] == 0 and partial["ai_calls"] == 1 and len(PROMPTS) == 1
+      and "AI 汇总被截断" in partial_report["blocks"][0]["text"]
+      and not any(block.get("ai") for block in partial_report["blocks"])
+      and any(block["t"] == "stats" for block in partial_report["blocks"])
+      and next(block for block in partial_report["blocks"] if block["t"] == "videos")["items"][0]["digest"] == "AI 赚钱｜普通人视角",
+      "赛道雷达汇总被截断时仍保存统计和逐条提炼，不追加 AI 调用")
+PROMPTS.clear()
+ROUTE["radar"] = successful_radar_response
+next_radar = run_task("radar", {"keywords": "AI", "days": 7, "n": 20})
+check(next_radar["state"] == "done" and len(PROMPTS) == 1
+      and "上一期的话题：AI 赚钱、工具测评" in PROMPTS[0]["messages"][1]["content"],
+      "下次汇总继续对照最近一份有话题的报告")
 ROUTE["radar"] = reply("这不是 json")
 t = run_task("radar", {"keywords": "AI", "days": 7, "n": 20})
 check(t["state"] == "error" and "json" in t["err"] and "没有自动重试" in t["err"] and t["report_id"] is None, "AI 返回的不是 json：任务报错（中文提示），不存报告，不重试")

@@ -41,7 +41,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import platform_bridge
     from dashboard_http import DashboardHTTP, SERVER_VERSION
-    from deepseek_client import AI_DEFAULT_DEEP_MODEL, AI_DEFAULT_MODEL, DeepSeek, ai_cost, is_priced
+    from deepseek_client import (
+        AI_DEFAULT_DEEP_MODEL, AI_DEFAULT_MODEL, THINKING_TOKEN_ALLOWANCE, DeepSeek, ai_cost, is_priced,
+    )
     from input_values import cut, to_int
     from analysis_jobs import AnalysisJobs, Cancelled
     from comment_analysis import (
@@ -2132,6 +2134,10 @@ def brand_flag(*texts):
     return ("涉及合作品牌「" + "、".join(hit) + "」，注意甲方关系") if hit else ""
 
 
+class AIOutputTruncated(RuntimeError):
+    pass
+
+
 class Task:
     """一次分析任务。cli() / ai() 包了一层：记数、记 token 和费用、每一步前看有没有被取消。"""
 
@@ -2188,7 +2194,7 @@ class Task:
         if err:
             raise RuntimeError(err)
         if res["finish"] == "length":
-            raise RuntimeError("AI 的回答太长被截断了，这一步没有结果")
+            raise AIOutputTruncated("AI 的回答太长被截断了，这一步没有结果")
         try:
             obj = json.loads(res["content"])
         except ValueError:
@@ -2310,8 +2316,8 @@ def an_estimate(kind, p):
         return {"cli": cli, "ai": 0, "tokens": 0, "cost": 0, "has_ai": False, "notes": notes}
     s = settings_get()
     if s["deep_thinking"] and deep:
-        tout += 8192 * deep
-        notes.append("已为深度思考预留每次最多 8192 个推理 token，按实际用量计费。")
+        tout += THINKING_TOKEN_ALLOWANCE * deep
+        notes.append(f"每次汇总的输出预算加 {THINKING_TOKEN_ALLOWANCE} 个 token。推理和正文共用输出额度，按实际用量计费。")
     tin_fast, out_fast = fast * 2400, fast * 350
     tin_deep = tin - tin_fast
     c1 = ai_cost(s["model_fast"], {"prompt": int(tin_fast * 0.6), "completion": out_fast, "cache": 0}, now) if fast else 0
@@ -2639,16 +2645,15 @@ def digests_for(task, vids):
     return out, errs
 
 
-def prev_report(kind, key):
-    r = db.one("SELECT * FROM an_reports WHERE kind=? AND key=? ORDER BY ts DESC, id DESC LIMIT 1", (kind, key))
-    return (r, json.loads(r["data"])) if r else (None, None)
-
-
-def prev_names(data, title):
-    """上一份报告里某一块的条目名字（给 AI 对比「这期新冒出来的」用）。"""
-    for b in (data or {}).get("blocks", []):
-        if b.get("title") == title:
-            return [r.get("name") or r.get("title") for r in b.get("rows", b.get("items", []))]
+def previous_topics(kind, key, title):
+    """找最近一份含指定主题的报告，跳过只有本机统计的报告。"""
+    rows = db.query("SELECT data FROM an_reports WHERE kind=? AND key=? ORDER BY ts DESC, id DESC", (kind, key))
+    for row in rows:
+        for block in json.loads(row["data"]).get("blocks", []):
+            if block.get("title") == title:
+                names = [item.get("name") or item.get("title") for item in block.get("rows", block.get("items", []))]
+                if names:
+                    return names
     return []
 
 
@@ -2672,7 +2677,8 @@ RADAR_SYSTEM = AI_GUARD + """
  "audience": {"focus": ["观众最在意的点，最多 5 条"], "questions": ["评论里反复出现的问题，最多 6 条，合并同类"]},
  "creators": [{"author": "作者名，照抄给你的", "what": "他这几条在讲什么，一句话"}],
  "suggestions": [{"title": "选题", "angle": "从哪个角度切", "why_now": "为什么现在做", "why_you": "为什么适合这位博主来讲"}]}
-要求：clusters 给 4 到 8 个，把意思相近的视频归在一起，每条视频最多进一个簇，videos 里填视频编号；fresh 给 0 到 4 个，new 表示它不在「上一期的话题」里（没给上一期就都填 false）；creators 写样本里点赞最高的几位作者，最多 8 个；suggestions 给 3 到 5 个，要避开已经挤满人的话题，结合博主的定位，用「你」称呼博主，不要照搬别人的选题。"""
+要求：clusters 给 4 到 8 个，把意思相近的视频归在一起，每条视频最多进一个簇，videos 里填视频编号；fresh 给 0 到 4 个，new 表示它不在「上一期的话题」里（没给上一期就都填 false）；creators 写样本里点赞最高的几位作者，最多 8 个；suggestions 给 3 到 5 个，要避开已经挤满人的话题，结合博主的定位，用「你」称呼博主，不要照搬别人的选题。
+只输出上面结构的 JSON。summary 不超过 120 字，其他解释性字段每项不超过 50 字。"""
 
 
 def run_radar(task):
@@ -2708,6 +2714,7 @@ def run_radar(task):
                                       ["点赞合计", fmt_wan(total_likes), f"最高一条 {fmt_wan(L(vids[0]))}"],
                                       ["前 3 条占了点赞的", f"{round(sum(L(v) for v in vids[:3]) * 100 / total_likes)}%", ""]]}]
     digests, sug = {}, None
+    summary_truncated = False
     if has_ai:
         task.at(3, "逐条提炼")
         digests, errs = digests_for(task, vids)
@@ -2720,13 +2727,17 @@ def run_radar(task):
             lines.append(f"#{i}｜{info[v]['author'] or '未知'}｜{L(v)} 赞｜{safe_text(info[v]['title'], 60)}"
                          + (f"｜话题：{d['topic']}｜角度：{d['angle']}｜形式：{d['format']}｜钩子：{d['hook']}｜观点：{'；'.join(d['points'])}"
                             if d else ""))
-        _r, pdata = prev_report("radar", key)
-        before = prev_names(pdata, "大家都在讲什么")
+        before = previous_topics("radar", key, "大家都在讲什么")
         cm_lines.sort(key=lambda t: -t[0])
         user = (me_context() + f"\n\n赛道关键词：{key}（{win}）\n\n视频（共 {len(vids)} 条）：\n" + "\n".join(lines)
                 + "\n\n评论区高赞评论（[点赞] 正文）：\n" + "\n".join(f"[{d}] {t}" for d, t in cm_lines[:60])
                 + ("\n\n上一期的话题：" + "、".join(before) if before else "\n\n没有上一期。") + "\n\n请输出 json。")
-        o = task.ai([{"role": "system", "content": RADAR_SYSTEM}, {"role": "user", "content": user}], 3500, "deep")
+        try:
+            o = task.ai([{"role": "system", "content": RADAR_SYSTEM}, {"role": "user", "content": user}], 3500, "deep")
+        except AIOutputTruncated:
+            summary_truncated = True
+            o = {}
+            blocks.insert(0, {"t": "note", "text": "AI 汇总被截断。这份报告保留了本机统计、来源视频和已完成的逐条提炼。需要完整汇总时，可在「设置」关闭「汇总时开深度思考」，再用原条件估算。"})
         if cut(o.get("summary"), 500):
             blocks.insert(0, {"t": "lead", "ai": True, "text": cut(o.get("summary"), 500)})
         rows, used = [], set()
@@ -2788,12 +2799,13 @@ def run_radar(task):
     if sug:
         blocks.append({"t": "suggest", "title": "给你的选题建议", "ai": True, "items": sug,
                        "note": "这是 AI 结合你的定位给的建议，拿来参考，别当结论。"})
-    if not has_ai:
+    if not has_ai or summary_truncated:
         hw = hot_words([((info[v]["title"] or "") + " " + (info[v]["text"] or "")[:800], L(v)) for v in vids], 20)
         if hw:
             blocks.append({"t": "bars", "title": "标题和文字稿里的高频词", "unit": " 条", "rows":
                            [{"name": w["w"], "n": w["n"], "share": round(w["n"] * 100 / len(vids))} for w in hw]})
-        blocks.append(no_ai_note())
+        if not has_ai:
+            blocks.append(no_ai_note())
     blocks.append({"t": "videos", "title": "来源视频", "note": "按点赞从高到低。", "items": [
         {"vid": v, "digest": (lambda d: f"{d['topic']}｜{d['angle']}" if d else "")(digests.get(v))} for v in vids]})
     blocks.append({"t": "note", "text": f"样本是用你的账号搜「{key}」、按最多点赞筛{win}得到的，会进你的抖音搜索记录。它不是这个赛道的全部，只是点赞最高的一批。"})
@@ -2834,8 +2846,7 @@ def run_pulse(task):
     if has_ai:
         task.at(2, "汇总成报告")
         lines = [f"#{i}｜{k}｜{L(v)} 赞｜{safe_text(info[v]['title'], 60)}｜{safe_text(info[v]['text'], 110)}" for i, (k, v) in enumerate(rows, 1)]
-        _r, pdata = prev_report("pulse", "大盘")
-        before = prev_names(pdata, "今天的注意力在哪")
+        before = previous_topics("pulse", "大盘", "今天的注意力在哪")
         user = (me_context() + "\n\n抽样视频：\n" + "\n".join(lines)
                 + ("\n\n上一次的热点：" + "、".join(before) if before else "\n\n没有上一次。") + "\n\n请输出 json。")
         o = task.ai([{"role": "system", "content": PULSE_SYSTEM}, {"role": "user", "content": user}], 2600, "deep")

@@ -101,8 +101,11 @@ const AN = (() => {
     const last = ST.recent.find((x) => sameScope(x, kind));
     const newest = (ST.reports[kind] || [])[0];
     if (last && last.state === 'error' && (!newest || last.finished > newest.ts)) {
+      const next = kind === 'radar' && last.err?.includes('回答太长被截断')
+        ? '在设置里关闭「汇总时开深度思考」，再用原条件估算。未过期的缓存会复用。'
+        : '改一下上面的内容，再点「估算并开始」重来';
       return `<div class="task err" role="status"><div class="task-now"><b>上一次没跑完</b><span>${esc(last.err || '')}</span></div>
-        <div class="task-meta"><div class="rp-meta">${metaRow(usage(last))}</div><span class="spacer"></span><span class="dim">改一下上面的内容，再点「估算并开始」重来</span></div></div>`;
+        <div class="task-meta"><div class="rp-meta">${metaRow(usage(last))}</div><span class="spacer"></span><span class="dim">${esc(next)}</span></div></div>`;
     }
     return '';
   }
