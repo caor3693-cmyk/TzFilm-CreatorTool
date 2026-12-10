@@ -1218,11 +1218,11 @@ NAV = [("brief", "看板"), ("comments", "评论"), ("radar", "赛道雷达"), (
 nav_html = front["index.html"][front["index.html"].index('<nav class="nav"'):front["index.html"].index("</nav>")]
 check(_re.findall(r'data-tab="(\w+)"[^>]*><span>([^<]+)</span>', nav_html) == NAV, "导航沿用原有页面顺序，末尾增加平台接入")
 check(_re.findall(r'class="nav-group"[^>]*>([^<]+)<', nav_html) == ["每天", "找选题", "看自己"], "导航分三组：每天 / 找选题 / 看自己")
-check(all(f"{k}: '{v}'" in front["app.js"] for k, v in NAV) and f"const TABS = {[k for k, _ in NAV]}" in front["app.js"],
-      "页面标题、数字键 1–9 的顺序和导航一致")
+check(all(dict(NAV)[kind] == name for kind, name in server.AN_KINDS.items())
+      and len({kind for kind, name in NAV}) == len(NAV) and all(f'id="view-{kind}"' in html for kind, name in NAV),
+      "导航与报告公开名称一致，且每个导航入口有独立页面")
 check(not any(w in front["index.html"] + front["app.js"] + front["world.js"] + front["motion.js"] for w in ("今日简报", "注意力雷达", "我的账号", "选题研究", "左边栏"))
-      and all(w not in front["analysis.js"] for w in ("注意力雷达", "我的账号")) and "今日简报" not in front["analysis.js"]
-      and "name: '我的观众'" in front["analysis.js"] and "name: '大盘风向'" in front["analysis.js"],
+      and all(w not in front["analysis.js"] for w in ("注意力雷达", "我的账号")) and "今日简报" not in front["analysis.js"],
       "旧名字（今日简报 / 注意力雷达 / 我的账号 / 选题研究）不再出现在界面上；所有入口读取服务端标题")
 check('<div id="brief-stage"></div><div id="brief-root"></div>' in front["index.html"] and '<h1 id="page-title">看板</h1>' in front["index.html"]
       and 'data-tab="brief" class="active"' in front["index.html"], "默认落地页是实时看板")

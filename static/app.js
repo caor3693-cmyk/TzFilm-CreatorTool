@@ -251,9 +251,10 @@ let OFFLINE = false;
 let STALE = false;        // 看板重启过，这个页面手里的令牌作废了
 let WORKS_ALL = store.get('dy_works_all', '0') === '1';
 const F = { filter: 'all', hideEmoji: true, hideBatch: false, sort: 'new', today: false, topic: '' };
-/* 页面的名字全站只在这里定一次（导航、标题、快速跳转都用它）。分三组：每天 / 找选题 / 看自己 */
-const TITLES = { brief: '看板', comments: '评论', radar: '赛道雷达', bench: '对标分析', pulse: '大盘风向',
-  research: '选题库', mine: '我的观众', overview: '账号数据', avatar: 'AI 分身', platforms: '平台接入' };
+/* 导航上的第一段文字是页面标题，其余 span 可以显示动态角标。 */
+const navButtons = $$('.nav button[data-tab]');
+const TITLES = Object.fromEntries(navButtons.map(button => [button.dataset.tab, button.firstElementChild.textContent]));
+const TABS = navButtons.map(button => button.dataset.tab);
 /* 每页一句话：来这里干什么 */
 const PURPOSE = { radar: '看一个赛道最近都在讲什么，哪里挤、哪里空', bench: '把一条对标视频的文字稿和评论区放在一起拆',
   pulse: '抽样看各个大类今天在讲什么，不是全站热榜', mine: '看自己的观众是谁、最想要什么、反复在问什么', avatar: '抖音 AI 分身的状态，只看不改',
@@ -1758,7 +1759,7 @@ function showTab(t) {
   if (t !== 'comments' && BACK && BACK.tab !== t) BACK = null;
   TAB = t;
   document.documentElement.dataset.tab = t;
-  $$('.nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === t));
+  navButtons.forEach((b) => b.classList.toggle('active', b.dataset.tab === t));
   $$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + t));
   if (history.replaceState) history.replaceState(null, '', '#' + t);
   renderPageSub();
@@ -1778,8 +1779,7 @@ function showTab(t) {
   setDocTitle();
   if (BOOTED) { const h1 = $('#page-title'); h1.setAttribute('tabindex', '-1'); h1.focus({ preventScroll: true }); }   // 换页以后焦点落到页面标题上：读屏会念出到了哪一页，键盘从这一页的开头接着走
 }
-$$('.nav button').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
-const TABS = ['brief', 'comments', 'radar', 'bench', 'pulse', 'research', 'mine', 'overview', 'avatar', 'platforms'];
+navButtons.forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 window.addEventListener('hashchange', () => {
   const h = location.hash.replace('#', '');
   if (TABS.includes(h) && h !== TAB) switchTab(h);

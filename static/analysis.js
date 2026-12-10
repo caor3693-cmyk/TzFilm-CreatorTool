@@ -2,18 +2,18 @@
 /* 分析这一半：看板页的下半截（今日要点）、四个分析模块（先估算、再确认、看进度、读报告）、单条视频的评论区分析、设置、录屏模式。
    用到 app.js 里的小工具（api / esc / $ / toast / showModal …）。所有来自评论、标题、AI 的文字都先转义再放进页面。 */
 const AN = (() => {
-  const pages = ['brief', 'radar', 'bench', 'mine', 'pulse'];
   const KIND = {
-    radar: { name: '赛道雷达', lede: '填一个赛道关键词，抓这几天点赞最高的一批视频，看大家都在讲什么、哪里已经挤满了人、哪些话题新而独特、观众在问什么，再给你几个选题。',
+    radar: { lede: '填一个赛道关键词，抓这几天点赞最高的一批视频，看大家都在讲什么、哪里已经挤满了人、哪些话题新而独特、观众在问什么，再给你几个选题。',
       get: ['大家都在讲什么、挤不挤', '新而独特的话题和观众在问的问题', '结合你定位的选题建议'] },
-    bench: { name: '对标分析', lede: '选一条或几条对标视频，把它的文字稿和评论区放在一起拆：开头怎么抓人、结构、论点、为什么能火、观众在问什么反对什么，以及你可以怎么做出差异。',
+    bench: { lede: '选一条或几条对标视频，把它的文字稿和评论区放在一起拆：开头怎么抓人、结构、论点、为什么能火、观众在问什么反对什么，以及你可以怎么做出差异。',
       get: ['开头、结构和论点是怎么搭的', '评论区在问什么、反对什么', '你可以怎么做出差异'] },
-    mine: { name: '我的观众', lede: '只用本机已经存下的评论、你的回复和粉丝曲线，看你的观众是谁、最想要什么、反复在问什么（顺手给回复草稿），以及下期可以讲什么。',
+    mine: { lede: '只用本机已经存下的评论、你的回复和粉丝曲线，看你的观众是谁、最想要什么、反复在问什么（顺手给回复草稿），以及下期可以讲什么。',
       get: ['观众是谁、最想要什么', '反复被问的问题，带回复草稿', '下期可以讲什么'] },
-    pulse: { name: '大盘风向', lede: '按一篮子大类关键词，各抽今天点赞最高的一页视频，看大家的注意力在哪、和上一次比有什么变化。这是抽样，不是全站热榜。',
+    pulse: { lede: '按一篮子大类关键词，各抽今天点赞最高的一页视频，看大家的注意力在哪、和上一次比有什么变化。这是抽样，不是全站热榜。',
       get: ['各个大类今天在讲什么', '和上一次比变了什么', '哪些值得你跟'] },
   };
-  const kindName = (k) => (KIND[k] ? KIND[k].name : k);
+  const pages = ['brief', ...Object.keys(KIND)];
+  const kindName = (k) => TITLES[k] || k;
   const ST = { live: [], recent: [], reports: {}, rid: {}, rep: {}, loading: {}, picks: new Set(), pickNames: {}, timer: null, settings: null, vcList: [], setup: null, asked: false };
   let VC = null;
 
@@ -752,7 +752,7 @@ const AN = (() => {
   document.addEventListener('creator-platform', () => {
     if (typeof prepareResearch === 'function') prepareResearch();
     ST.rep = {}; ST.reports = {}; ST.rid = {}; ST.picks.clear(); ST.pickNames = {};
-    for (const kind of ['radar','bench','pulse','mine']) $('#an-' + kind).replaceChildren();
+    for (const kind of Object.keys(KIND)) $('#an-' + kind).replaceChildren();
     $('#brief-root').replaceChildren(); $('#brief-root')._h = '';
   });
   function show(t) {
