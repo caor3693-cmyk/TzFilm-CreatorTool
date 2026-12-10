@@ -1,6 +1,7 @@
 """Machine-checked module boundaries for the local creator dashboard."""
 
 import ast
+import re
 import shutil
 import subprocess
 import unittest
@@ -74,6 +75,16 @@ class ArchitectureTest(unittest.TestCase):
                             and node.value.startswith(state_prefixes),
                             f"{module} defines platform state keys",
                         )
+
+    def test_research_cache_tables_have_one_owner(self):
+        tables = {"search_cache", "vid_cache", "vid_ai", "cm_cache"}
+        for module, tree in MODULES.items():
+            if module in ("research_cache", "storage"):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    words = set(re.findall(r"\b\w+\b", node.value.lower()))
+                    self.assertFalse(words & tables, f"{module} bypasses ResearchCache")
 
     def test_platform_requests_use_the_platform_views(self):
         for path in (ROOT / "static").glob("*.js"):

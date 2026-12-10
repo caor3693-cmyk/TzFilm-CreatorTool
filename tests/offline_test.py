@@ -256,6 +256,17 @@ server.api_snippet({"id": sid, "remove": True})
 check(len(server.api_state({})["snippets"]) == 6, "能删掉")
 check(server.api_snippet({"id": "abc", "remove": True})[0] == 400, "乱传 ID 被拒绝")
 
+# Legacy empty-but-complete pages, incomplete samples and expired rows are distinct cache states.
+cache = server.research_cache
+server.db.execute("INSERT INTO search_cache VALUES(?,?,?)", ("历史空页|7", int(time.time()), '["#end"]'))
+check(cache.search("历史空页", 7, 8) == [], "旧库终页标记保留空搜索结果")
+cache.save_search("未翻完", 7, ["123"], ended=False)
+check(cache.search("未翻完", 7, 2) is None and cache.search("未翻完", 7, 1) == ["123"], "样本不足时继续读下一页")
+cache.save_comments("cache-contract", [])
+check(cache.has_comments("cache-contract") and cache.comments("cache-contract") == [], "已读空评论页命中缓存")
+server.db.execute("UPDATE cm_cache SET ts=0 WHERE vid='cache-contract'")
+check(not cache.has_comments("cache-contract") and cache.comments("cache-contract") is None, "估算与执行都跳过过期评论页")
+
 print("8. 选题库 + 文字稿缓存 + 搜索记录 + 导出")
 SCRIPT["search video"] = lambda a: wrap({"video_list": [
     {"item_id": "777", "title": "AI 数字人怎么做", "nickname": "某博主", "statistics": {"digg_count": 23000},
@@ -821,7 +832,7 @@ check(rep["title"] == "赛道雷达：AI（近 7 天）" and kinds[0] == "stats"
 sc = [c for c in CALLS[n0:] if c[:2] == ["search", "video"]]
 check(all("--yes" not in c and c[c.index("--sort-type") + 1] == "1" and c[c.index("--publish-time") + 1] == "7" for c in sc)
       and "--cursor" in sc[1], "搜索用的是「最多点赞、近 7 天」，第二页带游标")
-v0 = server.vid_get(list(rep["videos"])[0])
+v0 = server.research_cache.video(list(rep["videos"])[0])
 check("今天讲AI" in v0["text"] and "bad.example" not in v0["text"], "搜索结果自带的文字稿存进了缓存（网址去掉）")
 
 server.api_settings_ai({"key": KEY})

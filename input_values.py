@@ -18,3 +18,12 @@ def fmt_wan(n):
     if n >= 10000:
         return f"{n / 10000:.1f}".rstrip("0").rstrip(".") + " 万"
     return str(n)
+
+def share_link(iid):
+    return f"https://www.iesdouyin.com/share/video/{iid}/" if iid else ""
+
+
+
+def https_only(u):
+    u = str(u or "")
+    return u if (u.startswith("https://") and len(u) <= 1000) else ""
