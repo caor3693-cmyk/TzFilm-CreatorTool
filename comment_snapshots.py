@@ -69,3 +69,41 @@ class CommentSnapshots:
         with self._db.transaction():
             self._db.execute("DELETE FROM vc_ai WHERE vid=?", (vid,))
             self._db.execute("DELETE FROM vc_snapshots WHERE vid=?", (vid,))
+
+    def catalog(self):
+        return self._db.query("""SELECT s.* FROM vc_snapshots s JOIN (SELECT vid, MAX(id) AS id FROM vc_snapshots GROUP BY vid) m
+                    ON m.id = s.id ORDER BY s.ts DESC""")
+
+    def timestamps(self, vid):
+        return [r["ts"] for r in self._db.query("SELECT ts FROM vc_snapshots WHERE vid=? ORDER BY ts DESC", (vid,))]
+
+    def set_title(self, vid, title, *, author=None):
+        if author is None:
+            self._db.execute("UPDATE vc_snapshots SET title=? WHERE vid=?", (title, vid))
+        else:
+            self._db.execute("UPDATE vc_snapshots SET title=?, author=? WHERE vid=?", (title, author, vid))
+
+    def summary(self, snapshot_id):
+        r = self._db.one("SELECT * FROM vc_ai WHERE snapshot_id=? ORDER BY ts DESC, id DESC LIMIT 1", (snapshot_id,))
+        if not r:
+            return None
+        return {"ts": r["ts"], "model": r["model"], "prompt_tokens": r["prompt_tokens"],
+                "completion_tokens": r["completion_tokens"], "cache_tokens": r["cache_tokens"], "cost": r["cost"],
+                "sent": r["sent"], "result": json.loads(r["data"])}
+
+
+    def save_summary(self, snapshot, result, *, model, usage, cost, sent, ts):
+        snapshot_id = snapshot["id"]
+        with self._db.transaction():
+            if not self._db.one("SELECT 1 FROM vc_snapshots WHERE id=?", (snapshot_id,)):
+                return None
+            self._db.execute(
+                """INSERT INTO vc_ai(snapshot_id, vid, ts, model, prompt_tokens, completion_tokens, cache_tokens,
+                   cost, sent, data) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (snapshot_id, snapshot["vid"], ts, model, usage["prompt"], usage["completion"], usage["cache"],
+                 cost, sent, json.dumps(result, ensure_ascii=False)),
+            )
+            self._db.execute("""DELETE FROM vc_ai WHERE snapshot_id=? AND id NOT IN
+                                (SELECT id FROM vc_ai WHERE snapshot_id=? ORDER BY ts DESC, id DESC LIMIT 3)""",
+                             (snapshot_id, snapshot_id))
+            return self.summary(snapshot_id)

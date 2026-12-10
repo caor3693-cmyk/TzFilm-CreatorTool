@@ -1516,7 +1516,7 @@ def api_analysis_start(b):
         snap = comment_snapshots.latest(vid)
         if snap and not b.get("fresh"):
             if meta["title"] and not snap["title"]:  # 之前是粘链接分析的，没有标题，这次知道了就补上
-                db.execute("UPDATE vc_snapshots SET title=?, author=? WHERE vid=?", (meta["title"], meta["author"], vid))
+                comment_snapshots.set_title(vid, meta["title"], author=meta["author"])
             return {"vid": vid, "cached": True}
         job = VC_JOBS.get(vid)
         if job and job["state"] in ("queued", "running"):
@@ -1623,7 +1623,7 @@ def vc_snap_public(snap):
     return {"id": snap["id"], "ts": snap["ts"], "total": snap["total"], "fetched": snap["fetched"],
             "title": snap["title"], "author": snap["author"], "link": snap["link"], "likes": snap["likes"],
             "note": snap["note"], "cap": VC_CAP,
-            "history": [r["ts"] for r in db.query("SELECT ts FROM vc_snapshots WHERE vid=? ORDER BY ts DESC", (snap["vid"],))]}
+            "history": comment_snapshots.timestamps(snap["vid"])}
 
 
 def vc_job_public(vid):
@@ -1646,14 +1646,13 @@ def api_analysis(qs):
     if snap:
         out["snapshot"] = vc_snap_public(snap)
         out["analysis"] = vc_analyze(snap, which)
-        out["ai"] = ai_latest(snap["id"])
+        out["ai"] = comment_snapshots.summary(snap["id"])
         out["ai_preview"] = ai_preview(snap)
     return out
 
 
 def vc_all():
-    rows = db.query("""SELECT s.* FROM vc_snapshots s JOIN (SELECT vid, MAX(id) AS id FROM vc_snapshots GROUP BY vid) m
-                ON m.id = s.id ORDER BY s.ts DESC""")
+    rows = comment_snapshots.catalog()
     return [dict(vid=r["vid"], title=r["title"], author=r["author"], link=r["link"], likes=r["likes"], **vc_brief(r))
             for r in rows]
 
@@ -1663,7 +1662,7 @@ def api_analysis_title(b):
     vid = str(b.get("id") or "")
     if not (VID_RE.fullmatch(vid) or NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
-    db.execute("UPDATE vc_snapshots SET title=? WHERE vid=?", (" ".join(str(b.get("title") or "").split())[:300], vid))
+    comment_snapshots.set_title(vid, " ".join(str(b.get("title") or "").split())[:300])
     return {"ok": True}
 
 
@@ -1718,7 +1717,7 @@ def api_analysis_export(qs):
     for t in a["topics"]:
         hits = [c for c in a["comments"] if t["name"] in c["topics"]][:5]
         out += [f"### {t['name']}（{t['n']} 条）", ""] + [f"- {line(c)}" for c in hits] + [""]
-    ai = ai_latest(snap["id"])
+    ai = comment_snapshots.summary(snap["id"])
     if ai:
         r = ai["result"]
         out += [f"## AI 总结（{ai['model']}，{time.strftime('%Y-%m-%d %H:%M', time.localtime(ai['ts']))} 生成）", "",
@@ -1888,15 +1887,6 @@ def ai_normalize(obj, texts):
     return out
 
 
-def ai_latest(snapshot_id):
-    r = db.one("SELECT * FROM vc_ai WHERE snapshot_id=? ORDER BY ts DESC, id DESC LIMIT 1", (snapshot_id,))
-    if not r:
-        return None
-    return {"ts": r["ts"], "model": r["model"], "prompt_tokens": r["prompt_tokens"],
-            "completion_tokens": r["completion_tokens"], "cache_tokens": r["cache_tokens"], "cost": r["cost"],
-            "sent": r["sent"], "result": json.loads(r["data"])}
-
-
 def api_analysis_ai(b):
     """让 DeepSeek 再总结一遍这份快照。用户点了才调；同一份快照总结过就直接给存下的，除非带 fresh。"""
     if DEMO:
@@ -1910,7 +1900,7 @@ def api_analysis_ai(b):
     if not deepseek.key()[0]:
         return 400, {"message": "还没设置 DeepSeek 的 key，先到「设置」里填"}
     if not b.get("fresh"):
-        old = ai_latest(snap["id"])
+        old = comment_snapshots.summary(snap["id"])
         if old:
             return {"ai": old, "cached": True}
     if not AI_LOCK.acquire(blocking=False):
@@ -1931,13 +1921,11 @@ def api_analysis_ai(b):
             note_error("AI 总结（DeepSeek）", "返回的不是合法 json")
             return 502, {"message": "AI 返回的不是能看懂的 json，这次没有存，也没有自动重试。可以再点一次" + used}
         now = int(time.time())
-        db.execute("""INSERT INTO vc_ai(snapshot_id, vid, ts, model, prompt_tokens, completion_tokens, cache_tokens, cost, sent, data)
-             VALUES(?,?,?,?,?,?,?,?,?,?)""",
-          (snap["id"], vid, now, res["model"], res["usage"]["prompt"], res["usage"]["completion"], res["usage"]["cache"],
-           ai_cost(res["model"], res["usage"], now), len(texts), json.dumps(result, ensure_ascii=False)))
-        db.execute("""DELETE FROM vc_ai WHERE snapshot_id=? AND id NOT IN
-             (SELECT id FROM vc_ai WHERE snapshot_id=? ORDER BY ts DESC, id DESC LIMIT 3)""", (snap["id"], snap["id"]))
-        return {"ai": ai_latest(snap["id"]), "cached": False}
+        summary = comment_snapshots.save_summary(snap, result, model=res["model"], usage=res["usage"], ts=now,
+                                                 cost=ai_cost(res["model"], res["usage"], now), sent=len(texts))
+        if summary is None:
+            return 409, {"message": "这份评论快照已经删除或被更新的样本替换。"}
+        return {"ai": summary, "cached": False}
     finally:
         AI_LOCK.release()
 
@@ -3845,7 +3833,7 @@ def demo_vc_ai(b):
     snap = comment_snapshots.latest(vid)
     if not snap:
         return 404, {"message": "这条还没分析过，先做关键词分析"}
-    old = ai_latest(snap["id"])
+    old = comment_snapshots.summary(snap["id"])
     if old and not b.get("fresh"):
         return {"ai": old, "cached": True}
     a = vc_analyze(snap, "general")
@@ -3864,13 +3852,11 @@ def demo_vc_ai(b):
     msgs, texts = ai_messages(snap)
     usage = {"prompt": int(sum(len(m["content"]) for m in msgs) * 0.6), "completion": int(len(json.dumps(result, ensure_ascii=False)) * 0.6), "cache": 0}
     now = int(time.time())
-    db.execute("""INSERT INTO vc_ai(snapshot_id, vid, ts, model, prompt_tokens, completion_tokens, cache_tokens, cost, sent, data)
-         VALUES(?,?,?,?,?,?,0,?,?,?)""",
-      (snap["id"], vid, now, DEMO_MODEL, usage["prompt"], usage["completion"], ai_cost(deepseek.model(), usage, now), len(texts),
-       json.dumps(result, ensure_ascii=False)))
-    db.execute("""DELETE FROM vc_ai WHERE snapshot_id=? AND id NOT IN
-         (SELECT id FROM vc_ai WHERE snapshot_id=? ORDER BY ts DESC, id DESC LIMIT 3)""", (snap["id"], snap["id"]))
-    return {"ai": ai_latest(snap["id"]), "cached": False, "demo": True}
+    summary = comment_snapshots.save_summary(snap, result, model=DEMO_MODEL, usage=usage, ts=now,
+                                             cost=ai_cost(deepseek.model(), usage, now), sent=len(texts))
+    if summary is None:
+        return 409, {"message": "这份评论快照已经删除或被更新的样本替换。"}
+    return {"ai": summary, "cached": False, "demo": True}
 
 
 def demo_boot(data_dir=None):

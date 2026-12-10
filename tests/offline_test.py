@@ -729,6 +729,11 @@ row = server.db.one("SELECT * FROM vc_ai WHERE vid=?", (S2,))
 check(row["model"] == "deepseek-flash" and row["prompt_tokens"] == 5000 and row["completion_tokens"] == 800
       and row["cache_tokens"] == 1000 and row["sent"] == 9 and row["snapshot_id"] == server.comment_snapshots.latest(S2)["id"],
       "结果和这份快照关联着存：模型名、token 用量、发了几条")
+removed = server.comment_snapshots.save("7000000000000000099", META, [], 0)
+server.comment_snapshots.delete(removed["vid"])
+late = server.comment_snapshots.save_summary(removed, {}, model="demo", usage={"prompt": 0, "completion": 0, "cache": 0},
+                                             cost=0, sent=0, ts=now)
+check(late is None and not server.comment_snapshots.summary(removed["id"]), "快照已删除时延迟返回的 AI 结果不会变成孤立记录")
 WED_10 = int(time.mktime(time.strptime("2026-12-02 10:00", "%Y-%m-%d %H:%M")))   # 这台机器是北京时间
 SUN_10 = int(time.mktime(time.strptime("2026-12-06 10:00", "%Y-%m-%d %H:%M")))
 usage = {"prompt": 5000, "completion": 800, "cache": 1000}
