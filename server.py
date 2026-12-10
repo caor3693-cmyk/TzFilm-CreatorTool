@@ -1479,6 +1479,7 @@ def api_analysis_start(b):
             return {"vid": vid, "cached": True}
         job = VC_JOBS.get(vid)
         if job and job["state"] in ("queued", "running"):
+            job["page_joined"] = True
             return {"vid": vid, "started": True}
         if any(j["state"] in ("queued", "running") for j in VC_JOBS.values()):
             return 409, {"message": "上一条还在分析，等它跑完再点"}
@@ -2683,16 +2684,23 @@ def bench_comments(task, vid, meta):
         if not cached:
             raise RuntimeError("拉评论失败：" + (existing["err"] or "没拿到评论"))
         return cached
+    reason = ""
     try:
         rows, total, _note = collect_douyin_comments(vid, task.cli, job)
         return comment_snapshots.save(vid, meta, rows, total)
     except Cancelled:
+        reason = "对标分析已取消"
         raise
-    except RuntimeError as error:
-        raise RuntimeError("拉评论失败：" + str(error)) from error
+    except Exception as error:
+        reason = str(error)[:200] or type(error).__name__
+        if isinstance(error, RuntimeError):
+            raise RuntimeError("拉评论失败：" + str(error)) from error
+        raise
     finally:
         with VC_LOCK:
-            VC_JOBS.pop(vid, None)
+            job.update(state="error" if reason else "done", err=reason, done=time.time())
+            if not job.get("page_joined"):
+                VC_JOBS.pop(vid, None)
             job["finished"].set()
 
 

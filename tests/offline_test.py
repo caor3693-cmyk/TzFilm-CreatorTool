@@ -496,6 +496,34 @@ check(server.api_analysis_start({"input": "看不懂的东西"})[0] == 400 and s
       "认不出的输入、不像 ID 的 ID 被拒绝")
 
 
+# Start from the report this time. Its failure must remain visible to a page that joined it.
+reverse_vid = "7099999999999999991"
+page_started, release_page = threading.Event(), threading.Event()
+def failed_report_page(_args):
+    page_started.set()
+    if not release_page.wait(5):
+        raise AssertionError("report page was never released")
+    raise RuntimeError("模拟平台读取失败")
+
+with patch.object(bench, "cli", side_effect=failed_report_page), ThreadPoolExecutor(max_workers=1) as pool:
+    pending = pool.submit(server.bench_comments, bench, reverse_vid, META)
+    try:
+        check(page_started.wait(2) and server.api_analysis_start({"id": reverse_vid})["started"],
+              "界面能加入报告率先开始的采集")
+    finally:
+        release_page.set()
+    try:
+        pending.result(timeout=5)
+    except RuntimeError as error:
+        check("模拟平台读取失败" in str(error), "报告保留平台失败原因")
+    else:
+        raise AssertionError("expected report sample to fail")
+terminal = server.api_analysis({"id": reverse_vid})
+check(isinstance(terminal, dict) and terminal["job"]["state"] == "error"
+      and "模拟平台读取失败" in terminal["job"]["err"], "已加入的界面能读取同一次采集的最终失败原因")
+server.api_analysis_delete({"id": reverse_vid})
+
+
 def wait_done(vid):
     for _ in range(300):
         if server.VC_JOBS.get(vid, {}).get("state") in ("done", "error"):
