@@ -14,8 +14,6 @@ const AN = (() => {
       get: ['各个大类今天在讲什么', '和上一次比变了什么', '哪些值得你跟'] },
   };
   const kindName = (k) => (KIND[k] ? KIND[k].name : k);
-  /* 后端存下的报告标题用的还是老名字，显示时换成现在的叫法（接口和导出的 Markdown 不动） */
-  const showTitle = (t) => String(t || '').replace(/^我的账号/, '我的观众').replace(/^注意力雷达/, '大盘风向');
   const ST = { live: [], recent: [], reports: {}, rid: {}, rep: {}, loading: {}, picks: new Set(), pickNames: {}, timer: null, settings: null, vcList: [], setup: null, asked: false };
   let VC = null;
 
@@ -172,7 +170,7 @@ const AN = (() => {
   function renderKind(kind, keepForm) {
     const el = $('#an-' + kind);
     const list = ST.reports[kind] || [];
-    const histRows = list.map((r) => `<div class="li"><button type="button" class="hist-btn ${r.id === ST.rid[kind] ? 'on' : ''}" data-rid="${r.id}"${r.id === ST.rid[kind] ? ' aria-current="true"' : ''}>${esc(showTitle(r.title))}${r.summary_state === 'partial' ? ' · 汇总待补' : ''}<br><span class="dim">${fmtTime(r.ts)}　${r.ai_calls ? esc(money(r.cost) || 'AI ' + r.ai_calls + ' 次') : '没有用 AI'}</span></button></div>`);
+    const histRows = list.map((r) => `<div class="li"><button type="button" class="hist-btn ${r.id === ST.rid[kind] ? 'on' : ''}" data-rid="${r.id}"${r.id === ST.rid[kind] ? ' aria-current="true"' : ''}>${esc(r.title)}${r.summary_state === 'partial' ? ' · 汇总待补' : ''}<br><span class="dim">${fmtTime(r.ts)}　${r.ai_calls ? esc(money(r.cost) || 'AI ' + r.ai_calls + ' 次') : '没有用 AI'}</span></button></div>`);
     const cur = list.findIndex((r) => r.id === ST.rid[kind]);
     const hist = cur >= 3 ? histRows.join('') : fold(histRows, 3);   // 正在看的那份排在第 4 位以后时不折，免得找不到
     if (!keepForm || !$('.an-form', el)) {
@@ -299,7 +297,7 @@ const AN = (() => {
     }).join('');
     const retry = rep.can_resume && !ST.live.some((t) => sameScope(t, 'radar'))
       ? '<label class="chk"><input type="checkbox" data-resume-think>本次补汇总开启深度思考</label><button type="button" class="btn primary sm" data-act="rp-resume">用原样本补汇总</button>' : '';
-    return `<div class="rp-head"><div><h2>${esc(showTitle(rep.title))}${rep.summary_state === 'partial' ? ' · 样本已保存，汇总待补' : ''}</h2><div class="rp-meta">${metaRow([fmtTime(rep.ts), ...usage(rep), rep.models ? esc(rep.models) : ''])}</div></div>
+    return `<div class="rp-head"><div><h2>${esc(rep.title)}${rep.summary_state === 'partial' ? ' · 样本已保存，汇总待补' : ''}</h2><div class="rp-meta">${metaRow([fmtTime(rep.ts), ...usage(rep), rep.models ? esc(rep.models) : ''])}</div></div>
         <div class="rp-tools">${retry}<button type="button" class="btn ghost sm" data-act="rp-export">导出 Markdown</button><button type="button" class="btn ghost sm" data-act="rp-del">删掉这份</button></div></div>
       <div class="rp-world" id="rpw-${rep.id}"></div>
       <div class="rp-body">
@@ -340,9 +338,9 @@ const AN = (() => {
       const live = b.live.find((t) => t.kind === r.kind), rep = r.report, name = esc(kindName(r.kind));
       const acts = `<div class="acts"><button type="button" class="btn ghost sm" data-go="${r.kind}" data-report-id="${rep ? rep.id : ''}">${rep ? (rep.summary_state === 'partial' ? '看已保存的样本' : '看完整报告') : '去跑一次'}</button>${live ? `<span class="dim" role="status">正在跑：${esc(live.label)}</span>` : ''}</div>`;
       if (!rep) return `<article class="brief-card none"><h3>${name}</h3><p class="note">${esc(description(r.kind))}</p>${acts}</article>`;
-      if (rep.summary_state === 'partial') return `<article class="brief-card"><h3>${name}</h3><p>${esc(showTitle(rep.title))}</p><p class="note">样本已保存，话题归纳和选题建议待补。</p>${acts}</article>`;
+      if (rep.summary_state === 'partial') return `<article class="brief-card"><h3>${name}</h3><p>${esc(rep.title)}</p><p class="note">样本已保存，话题归纳和选题建议待补。</p>${acts}</article>`;
       return `<article class="brief-card"><h3>${name}<span class="ai-tag">${fmtTime(rep.ts)}</span></h3>
-        ${rep.lead ? `<p class="lead">${rep.suggestions.length ? '<span class="src ai">AI 归纳</span>' : ''}${esc(rep.lead)}</p>` : `<p class="note">${esc(showTitle(rep.title))}</p>`}
+        ${rep.lead ? `<p class="lead">${rep.suggestions.length ? '<span class="src ai">AI 归纳</span>' : ''}${esc(rep.lead)}</p>` : `<p class="note">${esc(rep.title)}</p>`}
         ${rep.suggestions.length ? `<div class="label">AI 建议的选题</div><ul>${rep.suggestions.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>`
           : rep.points.length ? `<div class="label">${esc(rep.points_title)}</div><ul>${rep.points.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>` : ''}
         ${acts}</article>`;

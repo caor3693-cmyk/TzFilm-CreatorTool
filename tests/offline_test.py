@@ -11,6 +11,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, PROJECT)
 import server  # noqa: E402
 from comment_analysis import hot_words, is_ask  # noqa: E402
+from report_history import show_title
 import deepseek_client as ai_client  # noqa: E402
 
 CALLS = []
@@ -1076,8 +1077,11 @@ check(exp[0]["markdown"].startswith("# 我的观众：11-29 09:21\n") and "- 类
       "旧名字存下的报告：导出的 Markdown 标题、类型、文件名都换成新名字")
 check([server.api_an_report({"id": i})["title"] for i in old_ids] == ["我的观众：11-29 09:21", "大盘风向：11-29 21:05"]
       and [server.db.one("SELECT title FROM an_reports WHERE id=?", (i,))["title"] for i in old_ids] == ["我的账号：11-29 09:21", "注意力雷达：11-29 21:05"]
-      and server.show_title("赛道雷达：我的账号怎么做") == "赛道雷达：我的账号怎么做" and server.show_title(None) == "",
+      and show_title("赛道雷达：我的账号怎么做") == "赛道雷达：我的账号怎么做" and show_title(None) == "",
       "接口给出去的标题也换成新名字；库里存的原样没动；旧名字不在开头的不会被误改")
+check(all(next(row for row in server.api_an_reports({"kind": kind})["reports"] if row["id"] == rid)["title"] == title
+          for kind, rid, title in zip(("mine", "pulse"), old_ids, ("我的观众：11-29 09:21", "大盘风向：11-29 21:05"))),
+      "历史列表与详情沿用同一套旧标题转换")
 for i in old_ids:
     server.db.execute("DELETE FROM an_reports WHERE id=?", (i,))
 server.api_an_report_delete({"id": rep["id"]})
@@ -1184,9 +1188,9 @@ check(_re.findall(r'class="nav-group"[^>]*>([^<]+)<', nav_html) == ["每天", "�
 check(all(f"{k}: '{v}'" in front["app.js"] for k, v in NAV) and f"const TABS = {[k for k, _ in NAV]}" in front["app.js"],
       "页面标题、数字键 1–9 的顺序和导航一致")
 check(not any(w in front["index.html"] + front["app.js"] + front["world.js"] + front["motion.js"] for w in ("今日简报", "注意力雷达", "我的账号", "选题研究", "左边栏"))
-      and all(front["analysis.js"].count(w) == 1 for w in ("注意力雷达", "我的账号")) and "今日简报" not in front["analysis.js"]
+      and all(w not in front["analysis.js"] for w in ("注意力雷达", "我的账号")) and "今日简报" not in front["analysis.js"]
       and "name: '我的观众'" in front["analysis.js"] and "name: '大盘风向'" in front["analysis.js"],
-      "旧名字（今日简报 / 注意力雷达 / 我的账号 / 选题研究）不再出现在界面上；分析脚本里只剩「把旧报告标题换成新名字」那一处")
+      "旧名字（今日简报 / 注意力雷达 / 我的账号 / 选题研究）不再出现在界面上；所有入口读取服务端标题")
 check('<div id="brief-stage"></div><div id="brief-root"></div>' in front["index.html"] and '<h1 id="page-title">看板</h1>' in front["index.html"]
       and 'data-tab="brief" class="active"' in front["index.html"], "默认落地页是实时看板")
 # 实时看板：只读已经拉到本机的数据，不装成秒级实时，长时间开着不涨内存
@@ -1217,10 +1221,10 @@ if NODE_EARLY:
 const fs = require('fs');
 const an = fs.readFileSync(process.argv[1], 'utf8'), w = fs.readFileSync(process.argv[2], 'utf8');
 const pick = (src, name) => { const m = src.match(new RegExp('^\\s*const ' + name + ' = .*$', 'm')); if (!m) throw new Error('没找到 ' + name); return m[0]; };
-const A = new Function(['FLOW', 'flowHtml', 'showTitle', 'SRC', 'fold'].map((n) => pick(an, n)).join('\n') + '\nreturn { FLOW, flowHtml, showTitle, SRC, fold };')();
+const A = new Function(['FLOW', 'flowHtml', 'SRC', 'fold'].map((n) => pick(an, n)).join('\n') + '\nreturn { FLOW, flowHtml, SRC, fold };')();
 const B = new Function(pick(w, 'agoMin') + '\nreturn { agoMin };')();
 console.log(JSON.stringify({
-  flow: A.FLOW, at1: A.flowHtml(1), t1: A.showTitle('我的账号：12-04 09:21'), t2: A.showTitle('注意力雷达：12-04'), t3: A.showTitle('赛道雷达：美妆'), t4: A.showTitle(null),
+  flow: A.FLOW, at1: A.flowHtml(1),
   src: [A.SRC({ ai: true, t: 'items' }), A.SRC({ t: 'quotes' }), A.SRC({ t: 'stats' }), A.SRC({ t: 'videos' })],
   fold5: A.fold(['a', 'b', 'c', 'd', 'e'], 4), fold9: A.fold(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'], 4),
   ago: [B.agoMin(1000, 1020), B.agoMin(1000, 1300), B.agoMin(1000, 1000 + 7200 + 60), B.agoMin(2000, 1000)],
@@ -1228,8 +1232,6 @@ console.log(JSON.stringify({
     out = json.loads(subprocess.run([NODE_EARLY, "-e", js, os.path.join(STATIC, "analysis.js"), os.path.join(STATIC, "world.js")], capture_output=True, text=True, timeout=20).stdout)
     check(out["flow"] == ["估算", "确认", "运行", "出报告"] and out["at1"].count('class="done"') == 1 and out["at1"].count('class="on" aria-current="step"') == 1
           and "✓" in out["at1"], "分析的四步：估算 → 确认 → 运行 → 出报告，走到哪一步看得见")
-    check(out["t1"] == "我的观众：12-04 09:21" and out["t2"] == "大盘风向：12-04" and out["t3"] == "赛道雷达：美妆" and out["t4"] == "",
-          "后端存的旧报告标题在界面上换成新名字（只改显示，不改数据）")
     check(out["src"] == [["ai", "AI 归纳"], ["raw", "评论原话"], ["cnt", "本机数出来的"], None], "报告每一块标明来源：AI 归纳 / 评论原话 / 本机数出来的")
     check("<details" not in out["fold5"] and out["fold9"].count("<details") == 1 and "还有 5 条，展开看" in out["fold9"], "长列表先给前几条，其余折起来（只多一条时不折）")
     check(out["ago"] == ["刚刚", "5 分钟前", "2 小时前", "刚刚"], "「几分钟前更新」的说法：不到一分钟说刚刚，时钟不准时也不会出现负数")

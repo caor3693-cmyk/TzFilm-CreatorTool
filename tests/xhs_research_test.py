@@ -40,6 +40,13 @@ class XiaohongshuWorkspace(unittest.TestCase):
                     server.analysis_jobs._insert_report(task, (title, report_key, blocks, videos))
                     self.assertEqual(len(server.api_an_reports({"kind": kind, "platform": "xiaohongshu"})["reports"]), 1)
                     self.assertFalse(server.api_an_reports({"kind": kind})["reports"])
+                    def latest_brief():
+                        return next(r["report"] for r in server.api_brief({"platform": "xiaohongshu"})["reports"] if r["kind"] == kind)
+                    self.assertEqual(latest_brief()["key"], report_key)
+                    with patch.object(server.platforms, "preferred_profile", return_value="other-browser"):
+                        self.assertFalse(server.api_an_reports({"kind": kind, "platform": "xiaohongshu"})["reports"])
+                        self.assertIsNone(latest_brief())
+                        self.assertIn(report_key, [r["key"] for r in server.api_an_reports({})["reports"]])
                 item = server.api_search({"platform": "xiaohongshu", "q": "考研", "kind": "all"})["items"][0]
                 self.assertEqual(item["likes"], 12000)
                 self.assertTrue(server.api_idea({"add": item})["ok"])

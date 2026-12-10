@@ -11,3 +11,10 @@ def to_int(v):
 def cut(text, n):
     t = " ".join(str(text or "").split())
     return t if len(t) <= n else t[:n] + "…"
+
+def fmt_wan(n):
+    if n is None:
+        return "—"
+    if n >= 10000:
+        return f"{n / 10000:.1f}".rstrip("0").rstrip(".") + " 万"
+    return str(n)

@@ -32,6 +32,8 @@ flowchart TD
   Server --> Accounts["platform_accounts.py · 账号和快照"]
   Server --> Comment["comment_analysis.py · 评论统计"]
   Server --> Store["storage.py · SQLite"]
+  Server --> History["report_history.py · 历史、简报、导出"]
+  History --> Store
   Server --> Jobs["analysis_jobs.py · 队列和报告事务"]
   Jobs -->|"使用注入的存储接口"| Store
   Accounts --> Store
@@ -63,6 +65,7 @@ flowchart TD
 | `comment_analysis.py` | 主题关键词编译、评论标签、常客识别、热词和公开字段裁剪 | 评论区、关心点、平台观众分析、视频快照 |
 | `server.py` | 启动装配、本机路由表、轮询、抖音官方 CLI、搜索和评论区采集、四类分析工作流、演示数据 | 启动脚本及本机 HTTP 服务 |
 | `dashboard_http.py` | 回环 HTTP、静态资源、令牌和请求来源校验、JSON 与上传流分发 | 启动入口 |
+| `report_history.py` | 报告的历史顺序、账号筛选、公开标题、简报与 Markdown 导出 | 报告路由、首页和研究工作流 |
 | `analysis_jobs.py` | 分析入队、取消、并发上限、历史恢复和报告事务 | 四类分析入口、后台定期大盘分析 |
 | `deepseek_client.py` | DeepSeek 凭据、请求、模型、用量、错误和费用估算 | 设置、视频评论 AI 归纳、四类分析 |
 | `input_values.py` | 供输入和平台返回使用的文本规整、可选整数转换 | 工作流、DeepSeek |
