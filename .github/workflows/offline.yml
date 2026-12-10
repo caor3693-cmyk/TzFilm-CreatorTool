@@ -26,6 +26,7 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - run: node --test tests/report_views_test.mjs
       - run: python -X utf8 -I tests/architecture_test.py
       - run: python -X utf8 -I tests/xhs_research_test.py
       - run: python -X utf8 -I tests/offline_test.py .

@@ -117,24 +117,37 @@ const AN = (() => {
   }
 
   /* ---------- 四个分析页：上面发起，下面看报告 ---------- */
+  const pendingReads = new Map();
+  function beginRead(view) {
+    const ticket = Symbol(view);
+    pendingReads.set(view, ticket);
+    return () => pendingReads.get(view) === ticket;
+  }
   async function loadReports(kind) {
+    const current = beginRead(kind);
     const scope = platformViews.xhsActive() ? 'xiaohongshu' : 'douyin';
     ST.loading[kind] = !ST.rep[kind];
     if (ST.loading[kind] && TAB === kind) renderKind(kind, true);
     try {
       const result = await api('/api/an/reports?kind=' + kind + '&platform=' + scope);
-      if (platformViews.xhsActive() !== (scope === 'xiaohongshu')) return;
+      if (!current()) return;
       ST.reports[kind] = result.reports;
-    } catch (_) { ST.reports[kind] = ST.reports[kind] || []; }
+    } catch (_) {
+      if (!current()) return;
+      ST.reports[kind] = ST.reports[kind] || [];
+    }
     const list = ST.reports[kind];
     if (!list.some((r) => r.id === ST.rid[kind])) ST.rid[kind] = list.length ? list[0].id : null;
     const selected = list.find((r) => r.id === ST.rid[kind]);
     if (selected && (!ST.rep[kind] || ST.rep[kind].id !== selected.id || ST.rep[kind].summary_state !== selected.summary_state || ST.rep[kind].ai_calls !== selected.ai_calls)) {
       try {
         const rep = await api('/api/an/report?id=' + ST.rid[kind]);
-        if (rep.id !== ST.rid[kind] || (platformViews.xhsActive() !== (scope === 'xiaohongshu'))) return;
+        if (!current() || rep.id !== ST.rid[kind]) return;
         ST.rep[kind] = rep;
-      } catch (_) { ST.rep[kind] = null; }
+      } catch (_) {
+        if (!current()) return;
+        ST.rep[kind] = null;
+      }
     }
     if (!ST.rid[kind]) ST.rep[kind] = null;
     ST.loading[kind] = false;
@@ -322,12 +335,18 @@ const AN = (() => {
 
   /* ---------- 看板页的下半截：上面是实时看板（world.js 搭），下面是「今日要点」：四种分析各自最近一份报告 ---------- */
   async function renderBrief() {
+    const current = beginRead('brief');
     const el = $('#brief-root');
     if (!el._h) el.innerHTML = skel(4);
     let b;
     const xhs = platformViews.xhsActive();
-    try { b = await api('/api/brief?platform=' + (xhs ? 'xiaohongshu' : 'douyin')); } catch (e) { el._h = ''; el.innerHTML = emptyBox('报告要点没拿到', esc(e.message), [['再试一次', 'retry-brief']]); return; }
-    if (TAB !== 'brief' || xhs !== platformViews.xhsActive()) return;
+    try { b = await api('/api/brief?platform=' + (xhs ? 'xiaohongshu' : 'douyin')); } catch (e) {
+      if (!current() || TAB !== 'brief') return;
+      el._h = '';
+      el.innerHTML = emptyBox('报告要点没拿到', esc(e.message), [['再试一次', 'retry-brief']]);
+      return;
+    }
+    if (!current() || TAB !== 'brief') return;
     const data = window.DY.state();
     const q = window.DY.sumAuto('unanswered'), n = window.DY.sumAuto('new'), f = data?.followups.length || 0;
     const has = b.reports.filter((r) => r.report);
@@ -750,6 +769,8 @@ const AN = (() => {
   applyRec();
 
   document.addEventListener('creator-platform', () => {
+    pendingReads.clear();
+    ST.loading = {};
     if (typeof prepareResearch === 'function') prepareResearch();
     ST.rep = {}; ST.reports = {}; ST.rid = {}; ST.picks.clear(); ST.pickNames = {};
     for (const kind of Object.keys(KIND)) $('#an-' + kind).replaceChildren();
