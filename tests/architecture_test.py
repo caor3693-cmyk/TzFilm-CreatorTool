@@ -46,11 +46,12 @@ class ArchitectureTest(unittest.TestCase):
         io_modules = {"ctypes", "http", "os", "pathlib", "socket", "sqlite3", "subprocess", "urllib"}
         comment_imports = imports(MODULES["comment_analysis"])
         self.assertFalse(comment_imports & (io_modules | MODULES.keys()))
+        self.assertEqual(imports(MODULES["audience_metrics"]) & MODULES.keys(), {"comment_analysis", "input_values"})
         for module in ("dashboard_http", "analysis_jobs"):
             self.assertFalse(imports(MODULES[module]) & MODULES.keys(), module)
 
     def test_storage_and_account_state_have_one_owner(self):
-        state_prefixes = ("opencli:", "xhs:comments:", "xhs:sync:", "xhs:reply:")
+        state_prefixes = ("opencli:", "xhs:comments:", "xhs:sync:", "xhs:reply:", "xhs:followers:", "xhs:seen:", "xhs:follow:")
         for module, tree in MODULES.items():
             with self.subTest(module=module):
                 for node in ast.walk(tree):

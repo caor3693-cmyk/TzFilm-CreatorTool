@@ -4,6 +4,7 @@ import re
 from urllib.parse import parse_qs, urlsplit
 
 import platform_bridge
+from input_values import compact_count
 
 
 NOTE_ID = re.compile(r"xhs-[a-f0-9]{24}")
@@ -22,15 +23,6 @@ def note_key(link):
 
 def signed_link(link):
     return bool(note_key(link) and parse_qs(urlsplit(link).query).get("xsec_token"))
-
-
-def number(value):
-    if value is None or value == "":
-        return None
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)([万亿wW]?)\+?", str(value or "0").replace(",", "").strip())
-    if match:
-        return round(float(match[1]) * {"万": 10000, "亿": 100000000, "w": 10000, "W": 10000, "": 1}[match[2]])
-    return None
 
 
 def read(profile, action, *args):
@@ -53,7 +45,7 @@ def search(profile, keyword, days, limit, sort="1", kind="all"):
         key = note_key(link)
         if key and key not in result:
             result[key] = {"id": key, "kind": "xhs", "title": row.get("title") or "", "author": row.get("author") or "",
-                           "likes": number(row.get("likes")), "link": link, "cover": row.get("cover") or "",
+                           "likes": compact_count(row.get("likes")), "link": link, "cover": row.get("cover") or "",
                            "ctime": int(key[4:12], 16), "duration": None}
     return list(result.values())
 
@@ -73,6 +65,6 @@ def comments(profile, link):
         text = row.get("text") or ""
         if text:
             key = hashlib.sha256(f"{i}|{row.get('userId')}|{text}".encode()).hexdigest()[:24]
-            result.append({"cid": key, "text": text, "digg": number(row.get("likes")) or 0,
+            result.append({"cid": key, "text": text, "digg": compact_count(row.get("likes")) or 0,
                            "ctime": 0, "nick": row.get("author") or "", "u": row.get("userId") or "", "replies": 0})
     return result

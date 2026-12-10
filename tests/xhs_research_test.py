@@ -58,13 +58,27 @@ class XiaohongshuWorkspace(unittest.TestCase):
                 row = {"cid": "reader-q", "nick": "读者", "text": "数学该怎么复盘？", "uid": "reader", "digg": 1, "is_me": False, "parent": "", "first_seen": 90}
                 server.db.set(f"xhs:comments:{profile}:{key}", {"synced_at": 100, "rows": [row], "total": 1})
                 self.assertTrue(server.platforms.follow_xhs({"item": key, "cid": row["cid"], "on": True})["ok"])
-                board = server.xhs_board({})
+                with patch.object(server.platforms, "xhs_snapshot", wraps=server.platforms.xhs_snapshot) as snapshots:
+                    board = server.xhs_board({})
+                    snapshots.assert_called_once_with(profile, key)
                 self.assertEqual(board["followers"]["current"], 88)
                 self.assertEqual(board["followers"]["series"][-1][1], 88)
                 self.assertEqual(board["new_comments"], board["followups"])
                 self.assertEqual(board["questions"][0]["cid"], row["cid"])
                 self.assertTrue(server.platforms.mark_xhs_seen({"item": key})["ok"])
                 self.assertEqual(server.xhs_board({})["new_comments"], [])
+                before = server.platforms.browser_snapshot(profile, "xiaohongshu")
+                history_key = f"xhs:followers:{profile}:creator"
+                history = server.db.get(history_key)
+                save = server.db.set
+                def interrupt(key, value):
+                    if key.startswith("opencli:"):
+                        raise RuntimeError("模拟目录写入失败")
+                    save(key, value)
+                with patch.object(server.db, "set", side_effect=interrupt), self.assertRaises(RuntimeError):
+                    server.platforms._save_browser_snapshot(profile, "xiaohongshu", {"account": {"id": "creator", "followers": 99}})
+                self.assertEqual(server.db.get(history_key), history)
+                self.assertEqual(server.platforms.browser_snapshot(profile, "xiaohongshu"), before)
                 server.db.close()
 
 

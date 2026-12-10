@@ -39,20 +39,25 @@ class PlatformAccounts:
     def browser_snapshot(self, profile, platform):
         return self._db.get(_browser_snapshot_key(profile, platform)) if profile else None
 
-    def _save_browser_snapshot(self, profile, platform, result):
-        snapshot = {**result, "synced_at": int(time.time())}
-        account = (snapshot.get("account") or {}) if platform == "xiaohongshu" else {}
-        if account.get("id") and isinstance(account.get("followers"), int):
-            key = f"xhs:followers:{profile}:{account['id']}"
-            history = self._db.get(key) or []
-            point = [snapshot["synced_at"], account["followers"]]
-            if history and point[0] // 300 == history[-1][0] // 300:
-                history[-1] = point
-            else:
-                history.append(point)
-            snapshot["follower_history"] = history[-8640:]
-            self._db.set(key, snapshot["follower_history"])
-        self._db.set(_browser_snapshot_key(profile, platform), snapshot)
+    def _save_browser_snapshot(self, profile, platform, result, *, select=False):
+        with self._db.transaction():
+            if platform == "douyin" and select and not self._update_douyin_works(result["items"]):
+                return 409, {"message": "当前浏览器的作品目录与本机账号不匹配，保留上次同步的数据。"}
+            snapshot = {**result, "synced_at": int(time.time())}
+            account = (snapshot.get("account") or {}) if platform == "xiaohongshu" else {}
+            if account.get("id") and isinstance(account.get("followers"), int):
+                key = f"xhs:followers:{profile}:{account['id']}"
+                history = self._db.get(key) or []
+                point = [snapshot["synced_at"], account["followers"]]
+                if history and point[0] // 300 == history[-1][0] // 300:
+                    history[-1] = point
+                else:
+                    history.append(point)
+                snapshot["follower_history"] = history[-8640:]
+                self._db.set(key, snapshot["follower_history"])
+            self._db.set(_browser_snapshot_key(profile, platform), snapshot)
+            if select:
+                self._db.set(_PREFERRED_PROFILE, profile)
         return snapshot
 
     def _weixin_connection_path(self):
@@ -64,6 +69,13 @@ class PlatformAccounts:
 
     def xhs_snapshot(self, profile, iid):
         return self._db.get(_xhs_comments_key(profile, iid)) or {}
+
+    def xhs_discussions(self, profile):
+        """Read one catalogue and its matching note snapshots before deriving audience statistics."""
+        with self._db.transaction():
+            archive = self.browser_snapshot(profile, "xiaohongshu") or {}
+            snapshots = {note["id"]: self.xhs_snapshot(profile, note["id"]) for note in archive.get("items", [])}
+        return archive, snapshots
 
     def _xhs_command(self, profile, action, iid, *extra):
         rows = platform_bridge.command([*platform_bridge.profile_args(profile), "tzfilm-xiaohongshu", action,
@@ -260,12 +272,7 @@ class PlatformAccounts:
             result = platform_bridge.read_archive(platform, profile)
             if not profile:
                 return result
-            with self._db.transaction():
-                if platform == "douyin" and not self._update_douyin_works(result["items"]):
-                    return 409, {"message": "当前浏览器的作品目录与本机账号不匹配，保留上次同步的数据。"}
-                snapshot = self._save_browser_snapshot(profile, platform, result)
-                self._db.set(_PREFERRED_PROFILE, profile)
-            return snapshot
+            return self._save_browser_snapshot(profile, platform, result, select=True)
         except platform_bridge.BridgeError as error:
             return error.status, error.payload()
 

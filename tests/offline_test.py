@@ -1583,7 +1583,7 @@ with patch.object(server.platforms, "_xhs_command", side_effect=[{"status": "rea
     check(server.platforms.reply_xhs({**xpayload, "confirmed": True})[0] == 502 and cmd.call_args.args[1] == "reply"
           and server.platforms.reply_xhs({**xpayload, "confirmed": True})[0] == 409 and cmd.call_count == 2, "回执不确定时不会二次发送")
 check(server.platforms.xhs_comments({"item": iid})["rows"][0]["text"] == "怎么做？"
-      and len(server.xhs_audience("xhs-test")[1]) == 1 and iid not in server.analyze(), "两个平台的评论与分析样本独立")
+      and len(server.audience_metrics.xhs_audience(*server.platforms.xhs_discussions("xhs-test"), server.get_topics())[1]) == 1 and iid not in server.analyze(), "两个平台的评论与分析样本独立")
 p, err = server.an_params("mine", {"platform": "xiaohongshu", "local_only": True})
 with patch.object(server.deepseek, "key", side_effect=AssertionError("本机统计不应读取 AI 凭据")):
     t = server.Task(-1, "mine", p)

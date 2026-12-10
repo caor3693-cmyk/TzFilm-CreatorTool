@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import platform_bridge
     import xhs_research
+    import audience_metrics
     from dashboard_http import DashboardHTTP, SERVER_VERSION
     from deepseek_client import (
         AI_DEFAULT_DEEP_MODEL, AI_DEFAULT_MODEL, THINKING_TOKEN_ALLOWANCE, DeepSeek, ai_cost, is_priced,
@@ -788,28 +789,6 @@ def follower_series():
     return out, rows
 
 
-def follower_daily(rows):
-    """按天算新增：当天最后一个数 − 前一天最后一个数。第一天只能从开始记的那一刻算起。"""
-    days = {}
-    for ts, c in rows:
-        d = time.strftime("%Y-%m-%d", time.localtime(ts))
-        if d in days:
-            days[d][1] = c
-        else:
-            days[d] = [c, c, ts]
-    out, prev, prev_day = [], None, None
-    for d in sorted(days):
-        first, last, ts0 = days[d]
-        gap = 0
-        if prev_day:
-            t1, t0 = time.strptime(d, "%Y-%m-%d"), time.strptime(prev_day, "%Y-%m-%d")
-            gap = max(0, round((time.mktime(t1) - time.mktime(t0)) / 86400) - 1)
-        out.append({"day": d, "delta": last - (first if prev is None else prev), "end": last,
-                    "from_start": prev is None, "start_ts": ts0 if prev is None else None, "gap_days": gap})
-        prev, prev_day = last, d
-    return out[-90:]
-
-
 LOCAL_CMDS = ("auth status",)   # 这些命令只读本机、不联网，不算「调接口」
 
 
@@ -878,7 +857,7 @@ def api_state(_qs):
                       "delta24": (cur - base24[1]) if (cur is not None and base24) else None,
                       "delta24_span": (now - base24[0]) if base24 else None,
                       "today": (cur - today0) if (cur is not None and today0 is not None) else None,
-                      "since": rows[0][0] if rows else None, "series": series, "daily": follower_daily(rows)},
+                      "since": rows[0][0] if rows else None, "series": series, "daily": audience_metrics.follower_daily(rows)},
         "works": works, "followups": fol, "sent": sent,
         "poll": {"busy": GATE.current, "last_any": max(done_times) if any(done_times) else 0,
                  "tasks": {n: {"name": "作品下可见的作者回复" if n == "myreplies" and missing_monitor_command(("history", "comment")) else TASK_NAMES[n], "last": POLL[n].get("done") or 0, "ok": POLL[n]["ok"],
@@ -3021,82 +3000,10 @@ MINE_SYSTEM = AI_GUARD + """
 要求：faq 给 3 到 8 个，n 是你估计的大概人数，examples 填对应的提问编号。回复草稿不要替他承诺做不到的事，不要留联系方式；凡是你没法从给你的材料里确认的事实（价格、额度、规则、入口、时间、功能），不要自己编，写成【待核实：要补什么】让他自己填。next 给 3 到 5 个，结合博主的定位，用「你」称呼博主。"""
 
 
-def xhs_audience(profile):
-    works, groups, own = [], {}, []
-    people = {}
-    patterns = compile_topics(get_topics())
-    for w in platforms.xhs_catalog(profile):
-        snap = platforms.xhs_snapshot(profile, w["id"])
-        if not snap.get("synced_at"):
-            continue
-        iid = w["id"]
-        works.append({"item_id": iid, "label": w["title"], "source_title": w["title"]})
-        rows = snap["rows"]
-        replied = {}
-        for pos, r in enumerate(rows):
-            if not r["is_me"] or not r.get("parent"):
-                continue
-            mention = re.match(r"^回复\s*(.+?)\s*[:：]", r["text"])
-            if mention:
-                targets = [prev for prev in rows[:pos] if prev["nick"] == mention[1].strip()
-                           and (prev["cid"] == r["parent"] or prev["parent"] == r["parent"])]
-                if len(targets) == 1:
-                    replied[targets[0]["cid"]] = r["text"]
-            else:
-                replied[r["parent"]] = r["text"]
-        items = []
-        for r in rows:
-            if r.get("automated"):
-                continue
-            if r["is_me"]:
-                own.append(r["text"])
-            elif r.get("uid"):
-                people.setdefault(r["uid"], set()).add(iid)
-            items.append({**r, "ctime": 0, "avatar": "", "item_id": iid, "first_seen": 0})
-        # The web page gives a day, so minute-level burst detection is unavailable.
-        classified = classify_comments(items, 0, replied, set(), patterns, detect_bursts=False)
-        for c in classified:
-            c["_who"] = c["_uid"]
-        groups[iid] = classified
-    for items in groups.values():
-        for c in items:
-            c["fan"] = len(people.get(c["_who"], set())) >= 2
-    return works, groups, own[:20]
-
-
 def xhs_board(_qs):
     profile = platforms.preferred_profile()
-    archive = platforms.browser_snapshot(profile, "xiaohongshu") or {}
-    account = archive.get("account") or {}
-    _, groups, _ = xhs_audience(profile)
-    follow = platforms.xhs_followups(profile)
-    seen = platforms.xhs_seen(profile)
-    works, stream, topics, followups = [], [], Counter(), []
-    for note in archive.get("items", []):
-        iid = note["id"]
-        snap = platforms.xhs_snapshot(profile, iid)
-        new_ids = {r["cid"] for r in snap.get("rows", []) if r.get("first_seen", 0) > seen.get(iid, 0)}
-        rows = [c for c in groups.get(iid, []) if not c["is_me"] and not c["emoji_only"] and not c["batchy"]]
-        for row in rows:
-            item = {"cid": row["cid"], "item": iid, "nick": row["nick"], "text": row["text"], "ctime": 0,
-                    "new": row["cid"] in new_ids, "q": bool(row["is_q"]), "open": bool(row["is_q"] and not row["my_reply"])}
-            stream.append(item)
-            topics.update(row["topics"])
-            if follow.get(row["cid"]) == iid:
-                followups.append(item)
-        works.append({"item_id": iid, "label": note["title"], "source_title": note["title"], "auto": True,
-                      "total": xhs_research.number(note.get("comments")), "polled": snap.get("synced_at"), "stored": len(rows),
-                      "new": sum(c["cid"] in new_ids for c in rows), "unanswered": sum(bool(c["is_q"] and not c["my_reply"]) for c in rows)})
-    series = archive.get("follower_history") or []
-    ts = archive.get("synced_at")
-    daily = follower_daily(series)
-    return {"platform": "xiaohongshu", "me": {"nickname": account.get("name") or "小红书", "works": len(works)},
-            "followers": {"current": account.get("followers"), "series": series, "daily": daily, "since": series[0][0] if series else None,
-                          "today": daily[-1]["delta"] if daily and daily[-1]["day"] == time.strftime("%Y-%m-%d") else None},
-            "now": int(time.time()), "works": works, "stream": stream[:40], "questions": [c for c in stream if c["open"]], "new_comments": [c for c in stream if c["new"]],
-            "followups": followups, "stored": len(stream), "insights": {"total": len(stream),
-            "topics": [{"name": name, "n": count} for name, count in topics.most_common(6)]},
-            "poll": {"last_any": ts, "tasks": {"followers": {"last": ts, "every": 300}}}}
+    archive, snapshots = platforms.xhs_discussions(profile)
+    return audience_metrics.xhs_board(archive, snapshots, get_topics(), platforms.xhs_followups(profile), platforms.xhs_seen(profile))
 
 
 def run_mine(task):
@@ -3106,7 +3013,8 @@ def run_mine(task):
     task.at(1, "整理本机存下的评论和粉丝数据")
     xhs = task.params.get("platform") == "xiaohongshu"
     if xhs:
-        works, data, mine = xhs_audience(task.params["profile"])
+        archive, snapshots = platforms.xhs_discussions(task.params["profile"])
+        works, data, mine = audience_metrics.xhs_audience(archive, snapshots, get_topics())
     else:
         data = analyze()
         works = db.query("SELECT * FROM works WHERE polled IS NOT NULL ORDER BY ord ASC, created DESC")
@@ -3147,7 +3055,11 @@ def run_mine(task):
                              f"质疑和吐槽占 {round(sum(s['doubt'] for s in ss) * 100 / n)}%"})
     if len(cmp_rows) == 2:
         blocks.append({"t": "items", "title": "商单和自己选题的评论反馈", "items": cmp_rows, "note": "这几个比例是数出来的；作品太少的时候只能看个大概。"})
-    daily = follower_daily((platforms.browser_snapshot(task.params["profile"], "xiaohongshu") or {}).get("follower_history", [])) if xhs else follower_daily([(r["ts"], r["count"]) for r in db.query("SELECT ts, count FROM followers ORDER BY ts")])
+    if xhs:
+        samples = archive.get("follower_history", [])
+    else:
+        samples = [(r["ts"], r["count"]) for r in db.query("SELECT ts, count FROM followers ORDER BY ts")]
+    daily = audience_metrics.follower_daily(samples)
     if len(daily) < 7:
         growth = f"粉丝数是从看板第一次运行开始记的，现在只攒了 {len(daily)} 天，还看不出涨粉和发片的关系。攒够一两周再看。"
     else:
