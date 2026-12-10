@@ -2007,25 +2007,25 @@ analysis_jobs = AnalysisJobs(db, AN_KINDS, Task, run_analysis_report, log_analys
 
 
 def an_params(kind, b):
-    p = dict(b) if isinstance(b, dict) else {}
+    p = b if isinstance(b, dict) else {}
     xhs = p.get("platform") == "xiaohongshu"
-    if xhs and (DEMO or not platforms.preferred_profile()):
+    profile = platforms.preferred_profile() if xhs and not DEMO else None
+    if xhs and not profile:
         return None, "请在正式看台的平台接入中选好浏览器。"
-    result, error = analysis_params(kind, p)
+    result, error = _analysis_params(kind, p, profile)
     if result is not None and xhs:
-        result.update(platform="xiaohongshu", profile=platforms.preferred_profile(), local_only=p.get("local_only") is True)
+        result.update(platform="xiaohongshu", profile=profile, local_only=p.get("local_only") is True)
     return result, error
 
 
-def analysis_params(kind, b):
+def _analysis_params(kind, p, profile):
     """把网页传来的参数收拾干净。返回 (参数, None) 或 (None, 提示)。"""
-    p = b if isinstance(b, dict) else {}
     if kind == "radar" and "resume_id" in p:
         rid = to_int(p["resume_id"])
         row = db.one("SELECT ai_calls,params FROM an_reports WHERE kind='radar' AND id=? AND radar_input IS NOT NULL", (rid,))
         scope = json.loads(row["params"] or "{}") if row else {}
         if (not row or scope.get("platform") != p.get("platform") or
-                (scope.get("platform") == "xiaohongshu" and scope.get("profile") != platforms.preferred_profile())):
+                (scope.get("platform") == "xiaohongshu" and scope.get("profile") != profile)):
             return None, "这份报告没有待补的原样本汇总"
         if "expected_calls" in p and p["expected_calls"] != row["ai_calls"]:
             return None, "这份报告已经更新，请重新估算"
@@ -2040,7 +2040,7 @@ def analysis_params(kind, b):
                 "n": max(10, min(60, to_int(p.get("n")) or 30))}, None
     if kind == "bench":
         vids = []
-        p.pop("_links", None)
+        links = {}
         for raw in (p.get("vids") if isinstance(p.get("vids"), list) else [])[:8]:
             if p.get("platform") == "xiaohongshu":
                 text = str(raw).strip()
@@ -2050,7 +2050,7 @@ def analysis_params(kind, b):
                 link = text if signed_link(text) else offered if vid and note_key(offered) == vid else (saved or {}).get("link")
                 if not vid or not signed_link(link):
                     return None, "请从小红书网页版复制笔记的完整链接，或选择已搜索到的笔记。"
-                p.setdefault("_links", {})[vid] = link
+                links[vid] = link
                 err = None
             else:
                 vid, err = parse_video_ref(raw)
@@ -2062,13 +2062,10 @@ def analysis_params(kind, b):
             return None, "先选或者粘贴至少一条对标视频"
         if len(vids) > 5:
             return None, "一次最多对比 5 条"
-        return {"vids": vids, **({"links": p["_links"]} if p.get("_links") else {})}, None
+        return {"vids": vids, **({"links": links} if links else {})}, None
     if kind == "mine":
-        if p.get("platform") == "xiaohongshu":
-            profile = platforms.preferred_profile()
-            if not profile or not platforms.xhs_catalog(profile):
-                return None, "请先读取小红书笔记。"
-            return {"platform": "xiaohongshu", "profile": profile, "local_only": p.get("local_only") is True}, None
+        if profile and not platforms.xhs_catalog(profile):
+            return None, "请先读取小红书笔记。"
         return {}, None
     if kind == "pulse":
         return {"keywords": settings_get()["basket"]}, None

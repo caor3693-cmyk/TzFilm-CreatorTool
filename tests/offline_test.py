@@ -1630,7 +1630,10 @@ with patch.object(server.platforms, "_xhs_command", side_effect=[{"status": "rea
           and server.platforms.reply_xhs({**xpayload, "confirmed": True})[0] == 409 and cmd.call_count == 2, "回执不确定时不会二次发送")
 check(server.platforms.xhs_comments({"item": iid})["rows"][0]["text"] == "怎么做？"
       and len(server.audience_metrics.xhs_audience(*server.platforms.xhs_discussions("xhs-test"), server.get_topics())[1]) == 1 and iid not in server.analyze(), "两个平台的评论与分析样本独立")
-p, err = server.an_params("mine", {"platform": "xiaohongshu", "local_only": True})
+with patch.object(server.platforms, "preferred_profile", side_effect=["xhs-test", "xhs-test", "other-browser"]) as preference:
+    p, err = server.an_params("mine", {"platform": "xiaohongshu", "local_only": True})
+    check(not err and p["profile"] == "xhs-test" and preference.call_count == 1,
+          "同一报告请求只选一次浏览器，检查目录与入队始终属于同一账号")
 with patch.object(server.deepseek, "key", side_effect=AssertionError("本机统计不应读取 AI 凭据")):
     t = server.Task(-1, "mine", p)
     with patch.object(t, "at"), patch.object(t, "ai", side_effect=AssertionError("本机统计不应调用 AI")):
