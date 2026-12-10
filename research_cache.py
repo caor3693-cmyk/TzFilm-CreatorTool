@@ -1,14 +1,20 @@
 """Storage contract for the reusable inputs to research reports."""
 
 import json
+import re
 import time
 
+from comment_analysis import URL_RE
 from input_values import cut, to_int
 from work_references import https_only, share_link
 
 
 SEARCH_FRESH = 6 * 3600       # 同一个搜索 6 小时内直接用上次的结果
 COMMENT_FRESH = 3 * 86400     # 评论缓存 3 天
+
+
+def clean_transcript(text):
+    return re.sub(r"\n\s*\n+", "\n", URL_RE.sub("", text or "")).strip()
 
 
 class ResearchCache:
@@ -23,6 +29,19 @@ class ResearchCache:
           (v["id"], cut(v.get("title"), 300), str(v.get("author") or "")[:60], to_int(v.get("likes")), to_int(v.get("duration")),
            to_int(v.get("ctime")), https_only(v.get("link")) or share_link(v["id"]), https_only(v.get("cover")), text or "",
            int(time.time())))
+
+    def transcript(self, vid):
+        return self._db.one("SELECT text, chars, ts FROM transcripts WHERE vid=?", (vid,))
+
+    def save_transcript(self, vid, text, *, seed_ts=None):
+        chars = len(re.sub(r"\s", "", text))
+        if text:
+            # Warming the demo may fill a missing transcript, but must preserve an existing full copy.
+            conflict = "REPLACE" if seed_ts is None else "IGNORE"
+            ts = int(time.time()) if seed_ts is None else seed_ts
+            self._db.execute(f"INSERT OR {conflict} INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)",
+                             (vid, text, chars, ts))
+        return chars
 
     def video(self, vid):
         r = self._db.one("SELECT * FROM vid_cache WHERE vid=?", (vid,))

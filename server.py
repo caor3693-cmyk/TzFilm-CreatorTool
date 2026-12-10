@@ -51,7 +51,7 @@ try:
     from input_values import cut, fmt_wan, to_int
     from work_references import NOTE_ID, https_only, note_key, share_link, signed_link
     from idea_library import IdeaLibrary
-    from research_cache import ResearchCache
+    from research_cache import ResearchCache, clean_transcript
     from report_history import AN_KINDS, ReportHistory
     from analysis_jobs import AnalysisJobs, Cancelled
     from comment_analysis import (
@@ -1175,7 +1175,7 @@ def api_videotext(qs):
     if not iid.isdigit():
         return 400, {"message": "参数不对"}
     if qs.get("fresh") != "1":  # 拿过的文字稿存在本机，再看不用重新调接口
-        c = db.one("SELECT text, chars, ts FROM transcripts WHERE vid=?", (iid,))
+        c = research_cache.transcript(iid)
         if c:
             return {"text": c["text"], "chars": c["chars"], "cached": c["ts"]}
     if DEMO:
@@ -1186,11 +1186,8 @@ def api_videotext(qs):
         if "28001007" in msg or "not available" in msg:
             msg = "这条拿不到文字稿（目前自己的作品都拿不到）"
         return 502, {"message": msg}
-    t = re.sub(r"https?://\S+", "", find_key(d, "high_quality_text") or "")
-    t = re.sub(r"\n\s*\n+", "\n", t).strip()
-    chars = len(re.sub(r"\s", "", t))
-    if t:
-        db.execute("INSERT OR REPLACE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)", (iid, t, chars, int(time.time())))
+    t = clean_transcript(find_key(d, "high_quality_text"))
+    chars = research_cache.save_transcript(iid, t)
     return {"text": t, "chars": chars, "cached": None}
 
 
@@ -2256,7 +2253,7 @@ def an_estimate(kind, p):
         if not cli:
             notes.append("这些数据 6 小时内刚拉过，这次直接用缓存")
     elif kind == "pulse":
-        cli = sum(1 for kw in p["keywords"] if not research_cache.search(kw, 1, 8))
+        cli = sum(1 for kw in p["keywords"] if research_cache.search(kw, 1, 8) is None)
         deep = 1
         tin, tout = len(p["keywords"]) * 8 * 260 + 1500, 2200
         notes += [f"{len(p['keywords'])} 个大类关键词各搜一页，会进你的抖音搜索记录", "这是按关键词抽样，不是全站热榜"]
@@ -2264,7 +2261,7 @@ def an_estimate(kind, p):
         for vid in p["vids"]:
             if not comment_snapshots.latest(vid):
                 cli += VC_CAP // 50
-            if not db.one("SELECT 1 FROM transcripts WHERE vid=?", (vid,)):
+            if research_cache.transcript(vid) is None:
                 cli += 1
         deep = len(p["vids"]) + (1 if len(p["vids"]) > 1 else 0)
         tin, tout = len(p["vids"]) * 11000 + (3000 if len(p["vids"]) > 1 else 0), deep * 1800
@@ -2406,7 +2403,7 @@ def search_videos(task, kw, days, need):
         raw = b.get("video_list") or []
         for v, n in zip(raw, norm_search("video", b)):
             if n["id"] and n["id"] not in vids:
-                t = re.sub(r"\n\s*\n+", "\n", URL_RE.sub("", v.get("high_quality_text") or "")).strip()
+                t = clean_transcript(v.get("high_quality_text"))
                 research_cache.save_video(n, t)
                 vids.append(n["id"])
         cursor, sid = b.get("cursor") or 0, b.get("search_id") or sid
@@ -2834,15 +2831,14 @@ def bench_comments(task, vid, meta):
 
 def bench_text(task, vid):
     """对标视频的文字稿：先用存过的全文，没有就拿一次全文；拿不到再退回搜索结果自带的截断版。"""
-    r = db.one("SELECT text FROM transcripts WHERE vid=?", (vid,))
+    r = research_cache.transcript(vid)
     if r and r["text"]:
         return r["text"], "完整文字稿"
     d = task.cli(["video", "text", "--video-id", vid])
     if biz_ok(d):
-        t = re.sub(r"\n\s*\n+", "\n", URL_RE.sub("", find_key(d, "high_quality_text") or "")).strip()
+        t = clean_transcript(find_key(d, "high_quality_text"))
         if t:
-            db.execute("INSERT OR REPLACE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)",
-              (vid, t, len(re.sub(r"\s", "", t)), int(time.time())))
+            research_cache.save_transcript(vid, t)
             return t, "完整文字稿"
     v = research_cache.video(vid)
     if v and v["text"]:
@@ -3380,8 +3376,7 @@ def demo_warm():
         ids = [v["id"] for v in radar[:2]] if kw == "AI" else [v["id"] for v in vids if v.get("kw") == kw]
         research_cache.save_search(kw, 1, ids, ended=True)
     for i, v in enumerate(radar[:2]):
-        db.execute("INSERT OR IGNORE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)",
-          (v["id"], DEMO_SCRIPTS[i], len(re.sub(r"\s", "", DEMO_SCRIPTS[i])), now - 86400))
+        research_cache.save_transcript(v["id"], DEMO_SCRIPTS[i], seed_ts=now - 86400)
         if not comment_snapshots.latest(v["id"]):
             demo_snapshot(v["id"], v["title"], v["author"], v["likes"], DEMO_VC_EXTRA[i])
     return vids
@@ -3660,8 +3655,7 @@ def demo_seed():
     for i, (n, note) in enumerate(((0, "开头三秒直接说处境，可以学"), (1, ""), (4, "模板可以直接拿来改"), (5, "评论区一半的人在问怎么接到第一单"), (8, ""))):
         v = vids[n]
         idea_library.add(v, DEMO_PARAMS["radar"]["keywords"][0], demo=True, note=note, ts=now - (i + 1) * 7200)
-    db.execute("INSERT OR IGNORE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)",
-      (vids[4]["id"], vids[4]["text"], len(re.sub(r"\s", "", vids[4]["text"])), now - 7200))
+    research_cache.save_transcript(vids[4]["id"], vids[4]["text"], seed_ts=now - 7200)
     for kw, kind, sort, period, n, age in (("AI 工具", "video", "1", "7", 12, 5400), ("口播 提词", "video", "1", "7", 12, 86400),
                                           ("自动字幕", "video", "0", "0", 12, 2 * 86400), ("效率", "users", "0", "0", 4, 3 * 86400)):
         idea_library.record_search(kw, kind, sort, period, n, ts=now - age)
@@ -3767,8 +3761,7 @@ def demo_videotext(iid):
     """演示里的文字稿：预置过的那几条视频给预置的，别的给一句说明。存进本机缓存，和真的一样。"""
     v = research_cache.video(iid)
     t = (v or {}).get("text") or "（演示数据）这条视频没有预置文字稿。正常使用时，这里是这条视频的语音转写。"
-    chars = len(re.sub(r"\s", "", t))
-    db.execute("INSERT OR REPLACE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)", (iid, t, chars, int(time.time())))
+    chars = research_cache.save_transcript(iid, t)
     return {"text": t, "chars": chars, "cached": None, "demo": True}
 
 

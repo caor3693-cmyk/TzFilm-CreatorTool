@@ -260,6 +260,9 @@ check(server.api_snippet({"id": "abc", "remove": True})[0] == 400, "乱传 ID �
 cache = server.research_cache
 server.db.execute("INSERT INTO search_cache VALUES(?,?,?)", ("历史空页|7", int(time.time()), '["#end"]'))
 check(cache.search("历史空页", 7, 8) == [], "旧库终页标记保留空搜索结果")
+cache.save_search("冷门词", 1, [], ended=True)
+check(server.an_estimate("pulse", {"keywords": ["冷门词"]})["cli"] == 0,
+      "大盘估算与执行一致：已读到底的空搜索结果不会再调平台")
 cache.save_search("未翻完", 7, ["123"], ended=False)
 check(cache.search("未翻完", 7, 2) is None and cache.search("未翻完", 7, 1) == ["123"], "样本不足时继续读下一页")
 cache.save_comments("cache-contract", [])
