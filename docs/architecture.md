@@ -36,6 +36,8 @@ flowchart TD
   Jobs -->|"使用注入的存储接口"| Store
   Accounts --> Store
   Accounts --> Bridge["platform_bridge.py · OpenCLI 进程和投稿"]
+  Server --> XHS["xhs_research.py · 公开笔记搜索、正文与评论"]
+  XHS --> Bridge
   Server --> Bridge
   Accounts --> Weixin["weixin_drafts.py · 微信官方接口"]
   Weixin --> Bridge
@@ -56,6 +58,7 @@ flowchart TD
 | `storage.py` | `dashboard.db` 的表定义、加列迁移、首次常用回复、连接、事务和序列化访问 | 服务、账号快照、采集和分析 |
 | `platform_accounts.py` | 当前 OpenCLI 浏览器、按浏览器分隔的目录和小红书评论、公众号 AppID 快照、小红书同步进度及回复去重 | 平台路由、抖音采集、我的观众 |
 | `platform_bridge.py` | OpenCLI 启动参数、后台专窗、返回格式、投稿校验与回执 | 平台账号模块、媒体上传、抖音浏览器采集 |
+| `xhs_research.py` | 小红书公开笔记标识、搜索筛选、正文与可见评论的字段转换 | 搜索、选题、报告 |
 | `weixin_drafts.py` | 公众号 API 调用、草稿和指标投影、凭据读取及 Windows 加密保存 | 平台账号模块 |
 | `comment_analysis.py` | 主题关键词编译、评论标签、常客识别、热词和公开字段裁剪 | 评论区、关心点、平台观众分析、视频快照 |
 | `server.py` | 启动装配、本机路由表、轮询、抖音官方 CLI、搜索和评论区采集、四类分析工作流、演示数据 | 启动脚本及本机 HTTP 服务 |
@@ -90,6 +93,7 @@ flowchart TD
 
 ```sh
 python3 -I tests/architecture_test.py
+python3 -I tests/xhs_research_test.py
 python3 -I tests/offline_test.py .
 python3 -I tests/demo_test.py .
 ```
