@@ -67,7 +67,7 @@ class AnalysisJobs:
         with self._lock, self._db.transaction():
             if task.cancel:
                 raise Cancelled()
-            report_id = self._insert_report(task, report, "partial", json.dumps(snapshot, ensure_ascii=False))
+            report_id = self.insert_report(task, report, "partial", json.dumps(snapshot, ensure_ascii=False))
             task.save(report_id=report_id)
             task.report_id = report_id
 
@@ -161,12 +161,13 @@ class AnalysisJobs:
             task.save(finished=int(time.time()), **extra)
             self._live.pop(task.id, None)
 
-    def _insert_report(self, task, report, summary_state="", snapshot=None):
+    def insert_report(self, task, report, summary_state="", snapshot=None, *, ts=None):
+        """Store the same report format for queued tasks, radar checkpoints and historical demo samples."""
         title, key, blocks, videos = report
         return self._db.execute(
             """INSERT INTO an_reports(kind, key, title, ts, params, data, cli_calls, ai_calls, prompt_tokens,
                completion_tokens, cost, models, summary_state, radar_input) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (task.kind, key, title, int(time.time()), json.dumps(task.params, ensure_ascii=False),
+            (task.kind, key, title, int(time.time()) if ts is None else ts, json.dumps(task.params, ensure_ascii=False),
              json.dumps({"blocks": blocks, "videos": videos}, ensure_ascii=False), task.cli_calls, task.ai_calls,
              task.pt, task.ct, None if task.unpriced else round(task.cost, 5), "、".join(sorted(task.models)),
              summary_state, snapshot),
@@ -203,7 +204,7 @@ class AnalysisJobs:
                 )
                 self._save_usage(task)
             else:
-                report_id = self._insert_report(task, report)
+                report_id = self.insert_report(task, report)
             # Keep reports currently in use and the most recent completed comparison baseline.
             keep = {t.report_id for t in self._live.values() if t.report_id}
             keep.add(report_id)

@@ -12,6 +12,11 @@ AN_KINDS = {"radar": "赛道雷达", "bench": "对标分析", "mine": "我的观
 OLD_TITLES = (("我的账号", "我的观众"), ("注意力雷达", "大盘风向"))
 
 
+# Headers include only the fields exposed in lists. Saved model inputs may be large.
+_HEADER = """id, kind, key, title, ts, params, cli_calls, ai_calls, prompt_tokens, completion_tokens,
+             cost, models, summary_state, COALESCE(length(radar_input), 0) > 0 AS can_resume"""
+
+
 def show_title(title):
     """报告标题：开头是旧页面名的换成现在的叫法，其余原样。"""
     t = str(title or "")
@@ -26,7 +31,7 @@ def report_head(r):
             "title": show_title(r["title"]), "ts": r["ts"], "cli_calls": r["cli_calls"], "ai_calls": r["ai_calls"],
             "prompt_tokens": r["prompt_tokens"], "completion_tokens": r["completion_tokens"], "cost": r["cost"],
             "models": r["models"], "params": json.loads(r["params"] or "{}"),
-            "summary_state": r["summary_state"], "can_resume": bool(r["radar_input"])}
+            "summary_state": r["summary_state"], "can_resume": bool(r["can_resume"])}
 
 
 def blocks_md(blocks, videos):
@@ -97,9 +102,10 @@ class ReportHistory:
     def __init__(self, db):
         self._db = db
 
-    def _recent(self, kind, platform, profile, limit):
+    def _recent(self, kind, platform, profile, limit, *, include_data=False):
+        columns = _HEADER + (", data" if include_data else "")
         return self._db.query(
-            """SELECT * FROM an_reports WHERE kind=?
+            f"""SELECT {columns} FROM an_reports WHERE kind=?
                AND COALESCE(json_extract(params, '$.platform'), 'douyin')=?
                AND (?='douyin' OR json_extract(params, '$.profile')=?)
                ORDER BY ts DESC, id DESC LIMIT ?""",
@@ -110,13 +116,13 @@ class ReportHistory:
         if kind in AN_KINDS:
             rows = self._recent(kind, platform, profile, 40)
         else:
-            rows = self._db.query("SELECT * FROM an_reports ORDER BY ts DESC, id DESC LIMIT 40")
+            rows = self._db.query(f"SELECT {_HEADER} FROM an_reports ORDER BY ts DESC, id DESC LIMIT 40")
         return [report_head(r) for r in rows]
 
     def brief(self, platform, profile):
         out = []
         for kind in AN_KINDS:
-            rows = self._recent(kind, platform, profile, 1)
+            rows = self._recent(kind, platform, profile, 1, include_data=True)
             if not rows:
                 out.append({"kind": kind, "kind_name": AN_KINDS[kind], "report": None})
                 continue
@@ -132,7 +138,7 @@ class ReportHistory:
         return out
 
     def _row(self, report_id):
-        return self._db.one("SELECT * FROM an_reports WHERE id=?", (report_id,))
+        return self._db.one(f"SELECT {_HEADER}, data FROM an_reports WHERE id=?", (report_id,))
 
     def detail(self, report_id):
         row = self._row(report_id)

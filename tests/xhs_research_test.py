@@ -38,7 +38,7 @@ class XiaohongshuWorkspace(unittest.TestCase):
                     self.assertIn("xhs-" + key, videos)
                     self.assertTrue(report_key.startswith("小红书:"))
                     self.assertEqual(task.ai_calls, 0)
-                    server.analysis_jobs._insert_report(task, (title, report_key, blocks, videos))
+                    server.analysis_jobs.insert_report(task, (title, report_key, blocks, videos))
                     self.assertEqual(len(server.api_an_reports({"kind": kind, "platform": "xiaohongshu"})["reports"]), 1)
                     self.assertFalse(server.api_an_reports({"kind": kind})["reports"])
                     def latest_brief():

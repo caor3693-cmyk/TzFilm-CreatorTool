@@ -2074,10 +2074,6 @@ def analysis_params(kind, b):
     return None, "没有这种分析"
 
 
-def est_tokens(chars_in, out):
-    return int(chars_in * 0.6), out
-
-
 def an_estimate(kind, p):
     """开跑前估一下：要调几次抖音接口、几次 AI、大概多少 token 和钱。能用缓存的不算。"""
     if kind == "radar" and p.get("resume_id"):
@@ -3082,10 +3078,13 @@ def demo_report(kind, age):
     pt = sum(n * a for _r, n, a, _b in ai)
     ct = sum(n * b for _r, n, _a, b in ai)
     costs = [ai_cost(deepseek.model(r), {"prompt": n * a, "completion": n * b, "cache": 0}, ts) for r, n, a, b in ai]
-    return db.execute("""INSERT INTO an_reports(kind, key, title, ts, params, data, cli_calls, ai_calls, prompt_tokens, completion_tokens, cost, models)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-             (kind, key, title, ts, json.dumps(t.params, ensure_ascii=False), json.dumps({"blocks": blocks, "videos": videos}, ensure_ascii=False),
-              cli, sum(n for _r, n, _a, _b in ai), pt, ct, None if None in costs else round(sum(costs), 5), DEMO_MODEL))
+    t.cli_calls = cli
+    t.ai_calls = sum(n for _role, n, _input, _output in ai)
+    t.pt, t.ct = pt, ct
+    t.unpriced = None in costs
+    t.cost = 0 if t.unpriced else sum(costs)
+    t.models = {DEMO_MODEL}
+    return analysis_jobs.insert_report(t, (title, key, blocks, videos), ts=ts)
 
 
 def demo_works(now):
