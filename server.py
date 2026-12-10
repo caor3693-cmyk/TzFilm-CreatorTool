@@ -45,6 +45,8 @@ try:
     from deepseek_client import (
         AI_DEFAULT_DEEP_MODEL, AI_DEFAULT_MODEL, THINKING_TOKEN_ALLOWANCE, DeepSeek, ai_cost, is_priced,
     )
+    from douyin_result import biz_ok, body, err_text, inner
+    from comment_snapshots import CommentSnapshots, VC_CAP, collect_douyin_comments
     from input_values import cut, fmt_wan, https_only, share_link, to_int
     from research_cache import ResearchCache
     from report_history import AN_KINDS, ReportHistory
@@ -235,34 +237,6 @@ def run_cli(args, timeout):
     return d
 
 
-def inner(d):
-    x = d.get("data")
-    if not isinstance(x, dict):
-        return {}
-    if isinstance(x.get("result"), dict):
-        x = x["result"]
-    return x
-
-
-def biz_ok(d):
-    x = inner(d)
-    return bool(d.get("ok")) and x.get("err_no", 0) in (0, None) and x.get("error_code", 0) in (0, None)
-
-
-def body(d):
-    x = inner(d)
-    v = x.get("data")
-    return v if isinstance(v, (dict, list)) else x
-
-
-def err_text(d):
-    e = d.get("error") or {}
-    if e:
-        return f"{e.get('code', '')} {str(e.get('message', ''))[:160]}".strip()
-    x = inner(d)
-    return f"{x.get('err_no')} {x.get('err_msg') or x.get('description') or ''}".strip()
-
-
 def find_key(o, key):
     if isinstance(o, dict):
         for k, v in o.items():
@@ -289,6 +263,7 @@ def first_url(o):
 
 # ---------------------------------------------------------------- DB
 db = Store()
+comment_snapshots = CommentSnapshots(db)
 research_cache = ResearchCache(db)
 report_history = ReportHistory(db)
 platforms = PlatformAccounts(db, lambda: DATA_DIR, lambda: DEMO)
@@ -1456,8 +1431,6 @@ def api_searches(b):
 
 
 # ---------------------------------------------------------------- 评论区分析（自己的、别人的视频都行；点了才拉）
-VC_CAP = 300          # 每条视频最多拉多少条一级评论。评论按热度排，前几页最有代表性
-VC_KEEP = 3           # 每条视频留最近几次快照
 VC_COOLDOWN = 120     # 两次「重新分析」至少隔多少秒，免得连点
 # 通用主题：按「评论的人想干什么」分，不挑视频内容。「我的关心点」那套是按自己作品调的，界面上可以切。
 VC_TOPICS = [
@@ -1554,15 +1527,11 @@ def parse_video_ref(text):
     return None, "没认出来。请粘抖音的分享链接（带「/video/一串数字」的那种），或者直接粘作品 ID"
 
 
-def vc_latest(vid):
-    return db.one("SELECT * FROM vc_snapshots WHERE vid=? ORDER BY ts DESC, id DESC LIMIT 1", (vid,))
-
-
 def vc_meta(vid, given=None):
     """这条视频的标题 / 作者 / 链接：优先用网页带过来的，其次选题库里的，再次上一次快照里的。"""
     g = given or {}
     idea = db.one("SELECT title, author, link, likes FROM ideas WHERE vid=?", (vid,))
-    old = vc_latest(vid)
+    old = comment_snapshots.latest(vid)
     work = db.one("SELECT label,source_title FROM works WHERE item_id=?", (vid,))
     if work:
         g = dict(g)
@@ -1572,53 +1541,27 @@ def vc_meta(vid, given=None):
             "link": https_only(pick("link")) or f"https://www.douyin.com/video/{vid}", "likes": to_int(pick("likes"))}
 
 
+def new_snapshot_job(state):
+    return {"state": state, "page": 0, "fetched": 0, "total": None, "err": "", "started": time.time(),
+            "finished": threading.Event()}
+
+
 def vc_fetch(vid, meta):
-    """后台线程：一页一页拉评论（网页点的，优先于自动刷新），拉完存一份快照。"""
+    """Collect the interactive sample and leave its final progress visible to the page."""
     job = VC_JOBS[vid]
-    cursor, got, seen_ids, total, note = "0", [], set(), None, ""
     try:
-        while not xhs_research.NOTE_ID.fullmatch(vid) and len(got) < VC_CAP and job["page"] < VC_CAP // 50:   # 最多翻 6 页，哪怕中间有重复的也不多拉
-            job.update(state="running", page=job["page"] + 1)
-            d = comment_page(["comment", "list", "--video-id", vid, "--page-size", "50", "--page-token", cursor], user=True)
-            if not biz_ok(d):
-                if not got:
-                    raise RuntimeError(err_text(d) or "没拿到评论")
-                note = f"拉到第 {job['page']} 页时出错了，只分析了前面拿到的：{err_text(d)}"[:200]
-                break
-            b = body(d) or {}
-            total = b.get("total", total)
-            cs = b.get("comments") or []
-            for c in cs:
-                cid = str(c.get("cid") or "")
-                if not cid or cid in seen_ids:
-                    continue
-                seen_ids.add(cid)
-                u = c.get("user") or {}
-                got.append({"cid": cid, "text": c.get("text") or "", "digg": int(c.get("digg_count") or 0),
-                            "ctime": int(c.get("create_time") or 0), "nick": u.get("nickname") or "",
-                            "u": str(u.get("sec_uid") or ""), "replies": len(c.get("reply_comment") or [])})
-            job.update(fetched=len(got), total=total)
-            nxt = str(b.get("cursor"))
-            if not b.get("has_more") or not cs or nxt == cursor:
-                break
-            cursor = nxt
         if xhs_research.NOTE_ID.fullmatch(vid):
-            got = xhs_research.comments(meta["profile"], meta["link"])
-            note = "小红书网页版可见的一级评论，最多 50 条。"
-        got = got[:VC_CAP]
-        now = int(time.time())
-        db.execute("""INSERT INTO vc_snapshots(vid, ts, total, fetched, title, author, link, likes, note, data)
-             VALUES(?,?,?,?,?,?,?,?,?,?)""",
-          (vid, now, total if isinstance(total, int) else None, len(got), meta["title"], meta["author"], meta["link"],
-           meta["likes"], note, json.dumps(got, ensure_ascii=False, separators=(",", ":"))))
-        old = [r["id"] for r in db.query("SELECT id FROM vc_snapshots WHERE vid=? ORDER BY ts DESC, id DESC", (vid,))][VC_KEEP:]
-        for sid in old:  # 只留最近几次，连带把它们的 AI 总结也清掉
-            db.execute("DELETE FROM vc_ai WHERE snapshot_id=?", (sid,))
-            db.execute("DELETE FROM vc_snapshots WHERE id=?", (sid,))
-        job.update(state="done", fetched=len(got), done=time.time())
-    except Exception as e:  # noqa: BLE001
+            rows = xhs_research.comments(meta["profile"], meta["link"])[:VC_CAP]
+            total, note = None, "小红书网页版可见的一级评论，最多 50 条。"
+        else:
+            rows, total, note = collect_douyin_comments(vid, lambda args: comment_page(args, user=True), job)
+        comment_snapshots.save(vid, meta, rows, total, note)
+        job.update(state="done", fetched=len(rows), done=time.time())
+    except Exception as e:
         job.update(state="error", err=str(e)[:200] or type(e).__name__, done=time.time())
         log("评论区分析出错", vid, e)
+    finally:
+        job["finished"].set()
 
 
 def api_analysis_start(b):
@@ -1638,7 +1581,6 @@ def api_analysis_start(b):
             return 400, {"message": err}
     if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
         return 400, {"message": "作品 ID 不对"}
-    snap = vc_latest(vid)
     meta = vc_meta(vid, {k: b.get(k) for k in ("title", "author", "link", "likes")})
     if xhs_research.NOTE_ID.fullmatch(vid):
         link = meta.get("link")
@@ -1647,11 +1589,12 @@ def api_analysis_start(b):
         if not xhs_research.signed_link(link) or xhs_research.note_key(link) != vid:
             return 400, {"message": "请重新选择含完整链接的小红书笔记。"}
         meta.update(profile=platforms.preferred_profile(), link=link)
-    if snap and not b.get("fresh"):
-        if meta["title"] and not snap["title"]:  # 之前是粘链接分析的，没有标题，这次知道了就补上
-            db.execute("UPDATE vc_snapshots SET title=?, author=? WHERE vid=?", (meta["title"], meta["author"], vid))
-        return {"vid": vid, "cached": True}
     with VC_LOCK:
+        snap = comment_snapshots.latest(vid)
+        if snap and not b.get("fresh"):
+            if meta["title"] and not snap["title"]:  # 之前是粘链接分析的，没有标题，这次知道了就补上
+                db.execute("UPDATE vc_snapshots SET title=?, author=? WHERE vid=?", (meta["title"], meta["author"], vid))
+            return {"vid": vid, "cached": True}
         job = VC_JOBS.get(vid)
         if job and job["state"] in ("queued", "running"):
             return {"vid": vid, "started": True}
@@ -1659,8 +1602,12 @@ def api_analysis_start(b):
             return 409, {"message": "上一条还在分析，等它跑完再点"}
         if snap and time.time() - snap["ts"] < VC_COOLDOWN:
             return 429, {"message": "刚分析过，过两分钟再重新拉"}
-        VC_JOBS[vid] = {"state": "queued", "page": 0, "fetched": 0, "total": None, "err": "", "started": time.time()}
-    threading.Thread(target=vc_fetch, args=(vid, meta), daemon=True).start()
+        VC_JOBS[vid] = new_snapshot_job("queued")
+        try:
+            threading.Thread(target=vc_fetch, args=(vid, meta), daemon=True).start()
+        except RuntimeError:
+            VC_JOBS.pop(vid, None)
+            raise
     return {"vid": vid, "started": True}
 
 
@@ -1769,7 +1716,7 @@ def api_analysis(qs):
     vid, which = qs.get("id", ""), qs.get("set", "general")
     if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)) or which not in VC_SETS:
         return 400, {"message": "参数不对"}
-    job, snap = vc_job_public(vid), vc_latest(vid)
+    job, snap = vc_job_public(vid), comment_snapshots.latest(vid)
     if not snap and not job:
         return 404, {"message": "这条还没分析过"}
     out = {"vid": vid, "job": job, "ai_ready": bool(deepseek.key()[0]), "ai_model": deepseek.model()}
@@ -1801,12 +1748,12 @@ def api_analysis_delete(b):
     vid = str(b.get("id") or "")
     if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
-    j = VC_JOBS.get(vid)
-    if j and j["state"] in ("queued", "running"):
-        return 409, {"message": "这条正在分析，等它跑完再删"}
-    db.execute("DELETE FROM vc_ai WHERE vid=?", (vid,))
-    db.execute("DELETE FROM vc_snapshots WHERE vid=?", (vid,))
-    VC_JOBS.pop(vid, None)
+    with VC_LOCK:
+        j = VC_JOBS.get(vid)
+        if j and j["state"] in ("queued", "running"):
+            return 409, {"message": "这条正在分析，等它跑完再删"}
+        comment_snapshots.delete(vid)
+        VC_JOBS.pop(vid, None)
     return {"ok": True}
 
 
@@ -1815,7 +1762,7 @@ def api_analysis_export(qs):
     vid, which = qs.get("id", ""), qs.get("set", "general")
     if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)) or which not in VC_SETS:
         return 400, {"message": "参数不对"}
-    snap = vc_latest(vid)
+    snap = comment_snapshots.latest(vid)
     if not snap:
         return 404, {"message": "这条还没分析过"}
     a = vc_analyze(snap, which)
@@ -2034,7 +1981,7 @@ def api_analysis_ai(b):
     vid = str(b.get("id") or "")
     if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
-    snap = vc_latest(vid)
+    snap = comment_snapshots.latest(vid)
     if not snap:
         return 404, {"message": "这条还没分析过，先做关键词分析"}
     if not deepseek.key()[0]:
@@ -2374,7 +2321,7 @@ def an_estimate(kind, p):
         else:            # 搜过了：缓存里有什么就少调什么
             known.sort(key=lambda v: -((research_cache.video(v) or {}).get("likes") or 0))
             known = known[:p["n"]]
-            cli += sum(1 for v in known[:10] if not vc_latest(v) and not research_cache.has_comments(v))
+            cli += sum(1 for v in known[:10] if not comment_snapshots.latest(v) and not research_cache.has_comments(v))
             fast = sum(1 for v in known if not research_cache.has_digest(v))
         deep = 1
         tin, tout = fast * 2400 + 9000, fast * 350 + 2500
@@ -2389,7 +2336,7 @@ def an_estimate(kind, p):
         notes += [f"{len(p['keywords'])} 个大类关键词各搜一页，会进你的抖音搜索记录", "这是按关键词抽样，不是全站热榜"]
     elif kind == "bench":
         for vid in p["vids"]:
-            if not vc_latest(vid):
+            if not comment_snapshots.latest(vid):
                 cli += VC_CAP // 50
             if not db.one("SELECT 1 FROM transcripts WHERE vid=?", (vid,)):
                 cli += 1
@@ -2548,7 +2495,7 @@ def search_videos(task, kw, days, need):
 
 def comments_light(task, vid):
     """一条视频最热的一页评论（只要正文和点赞）。有完整快照就用快照，其次用 3 天内的缓存，再不行才拉一页。"""
-    snap = vc_latest(vid)
+    snap = comment_snapshots.latest(vid)
     if snap:
         return json.loads(snap["data"])[:50]
     cached = research_cache.comments(vid)
@@ -2929,39 +2876,34 @@ gaps 给 2 到 4 条，结合博主的定位，用「你」称呼博主。"""
 
 
 def bench_comments(task, vid, meta):
-    """对标视频的评论：有快照就用，没有就照「评论区分析」的规矩拉最热的 300 条并存成快照。"""
-    if not vc_latest(vid):
+    """Reuse a saved or in-flight sample before collecting through the metered report task."""
+    with VC_LOCK:
+        cached = comment_snapshots.latest(vid)
+        if cached:
+            return cached
+        existing = VC_JOBS.get(vid)
+        if existing is None or existing["state"] not in ("queued", "running"):
+            existing = None
+            job = VC_JOBS[vid] = new_snapshot_job("running")
+    if existing is not None:
+        while not existing["finished"].wait(0.25):
+            if task.cancel:
+                raise Cancelled()
+        cached = comment_snapshots.latest(vid)
+        if not cached:
+            raise RuntimeError("拉评论失败：" + (existing["err"] or "没拿到评论"))
+        return cached
+    try:
+        rows, total, _note = collect_douyin_comments(vid, task.cli, job)
+        return comment_snapshots.save(vid, meta, rows, total)
+    except Cancelled:
+        raise
+    except RuntimeError as error:
+        raise RuntimeError("拉评论失败：" + str(error)) from error
+    finally:
         with VC_LOCK:
-            VC_JOBS[vid] = {"state": "running", "page": 0, "fetched": 0, "total": None, "err": "", "started": time.time()}
-        real, GATE_run = task.cli, None
-        cursor, got, seen_ids, total = "0", [], set(), None
-        while len(got) < VC_CAP and VC_JOBS[vid]["page"] < VC_CAP // 50:
-            VC_JOBS[vid]["page"] += 1
-            d = real(["comment", "list", "--video-id", vid, "--page-size", "50", "--page-token", cursor])
-            if not biz_ok(d):
-                if not got:
-                    VC_JOBS.pop(vid, None)
-                    raise RuntimeError("拉评论失败：" + err_text(d))
-                break
-            b = body(d) or {}
-            total, cs = b.get("total", total), b.get("comments") or []
-            for c in cs:
-                cid, u = str(c.get("cid") or ""), c.get("user") or {}
-                if cid and cid not in seen_ids:
-                    seen_ids.add(cid)
-                    got.append({"cid": cid, "text": c.get("text") or "", "digg": int(c.get("digg_count") or 0),
-                                "ctime": int(c.get("create_time") or 0), "nick": u.get("nickname") or "",
-                                "u": str(u.get("sec_uid") or ""), "replies": len(c.get("reply_comment") or [])})
-            nxt = str(b.get("cursor"))
-            if not b.get("has_more") or not cs or nxt == cursor:
-                break
-            cursor = nxt
-        db.execute("""INSERT INTO vc_snapshots(vid, ts, total, fetched, title, author, link, likes, note, data)
-             VALUES(?,?,?,?,?,?,?,?,?,?)""",
-          (vid, int(time.time()), total if isinstance(total, int) else None, len(got[:VC_CAP]), meta["title"], meta["author"],
-           meta["link"], meta["likes"], "", json.dumps(got[:VC_CAP], ensure_ascii=False, separators=(",", ":"))))
-        VC_JOBS.pop(vid, None)
-    return vc_latest(vid)
+            VC_JOBS.pop(vid, None)
+            job["finished"].set()
 
 
 def bench_text(task, vid):
@@ -3559,14 +3501,8 @@ def demo_cm(seed, n, extra=(), author=""):
 def demo_snapshot(vid, title, author, likes, extra=(), salt=0, n=44):
     """存一份「评论区分析」的快照（只留最近几份，规矩和真的一样）。评论是编的，不调接口。salt 不一样，编出来的那批评论就不一样。"""
     got = demo_cm(int(vid[-6:]) + salt, n, extra, author)
-    db.execute("""INSERT INTO vc_snapshots(vid, ts, total, fetched, title, author, link, likes, note, data)
-         VALUES(?,?,?,?,?,?,?,?,?,?)""",
-      (vid, int(time.time()), int(len(got) * 2.3) + 7, len(got), cut(title, 300), str(author or "")[:60], "", to_int(likes), "",
-       json.dumps(got, ensure_ascii=False, separators=(",", ":"))))
-    for r in db.query("SELECT id FROM vc_snapshots WHERE vid=? ORDER BY ts DESC, id DESC", (vid,))[VC_KEEP:]:
-        db.execute("DELETE FROM vc_ai WHERE snapshot_id=?", (r["id"],))
-        db.execute("DELETE FROM vc_snapshots WHERE id=?", (r["id"],))
-    return vc_latest(vid)
+    meta = {"title": cut(title, 300), "author": str(author or "")[:60], "link": "", "likes": to_int(likes)}
+    return comment_snapshots.save(vid, meta, got, int(len(got) * 2.3) + 7)
 
 
 def demo_warm():
@@ -3587,7 +3523,7 @@ def demo_warm():
     for i, v in enumerate(radar[:2]):
         db.execute("INSERT OR IGNORE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)",
           (v["id"], DEMO_SCRIPTS[i], len(re.sub(r"\s", "", DEMO_SCRIPTS[i])), now - 86400))
-        if not vc_latest(v["id"]):
+        if not comment_snapshots.latest(v["id"]):
             demo_snapshot(v["id"], v["title"], v["author"], v["likes"], DEMO_VC_EXTRA[i])
     return vids
 
@@ -3982,7 +3918,7 @@ def demo_videotext(iid):
 
 def demo_videocomments(iid):
     """演示里「看评论」：有快照就用快照里的，没有就现编一页。"""
-    snap = vc_latest(iid)
+    snap = comment_snapshots.latest(iid)
     cs = json.loads(snap["data"]) if snap else demo_cm(int(iid[-6:]), 14)
     cs = sorted(cs, key=lambda c: -c["digg"])[:40]
     return {"total": snap["total"] if snap else len(cs) * 3, "demo": True,
@@ -4043,7 +3979,7 @@ def demo_vc_start(b):
             return 400, {"message": err}
     if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
         return 400, {"message": "作品 ID 不对"}
-    if vc_latest(vid) and not b.get("fresh"):
+    if comment_snapshots.latest(vid) and not b.get("fresh"):
         return {"vid": vid, "cached": True}
     meta, v = vc_meta(vid, {k: b.get(k) for k in ("title", "author", "likes")}), research_cache.video(vid) or {}
     demo_snapshot(vid, meta["title"] or v.get("title") or "", meta["author"] or v.get("author") or "",
@@ -4057,7 +3993,7 @@ def demo_vc_ai(b):
     vid = str(b.get("id") or "")
     if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
-    snap = vc_latest(vid)
+    snap = comment_snapshots.latest(vid)
     if not snap:
         return 404, {"message": "这条还没分析过，先做关键词分析"}
     old = ai_latest(snap["id"])

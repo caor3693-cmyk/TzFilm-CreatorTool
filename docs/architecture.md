@@ -30,6 +30,10 @@ flowchart TD
   App --> HTTP["dashboard_http.py · 本机 HTTP"]
   HTTP -->|"调用注册的路由"| Server["server.py · 工作流和运行入口"]
   Server --> Accounts["platform_accounts.py · 账号和快照"]
+  Server --> Snapshots["comment_snapshots.py · 作品评论快照"]
+  Snapshots --> Store
+  Snapshots --> Result["douyin_result.py · 官方 CLI 响应"]
+  Server --> Result
   Server --> Comment["comment_analysis.py · 评论统计"]
   Server --> Store["storage.py · SQLite"]
   Server --> Cache["research_cache.py · 研究样本缓存"]
@@ -64,6 +68,7 @@ flowchart TD
 | `platform_bridge.py` | OpenCLI 启动参数、后台专窗、返回格式、投稿校验与回执 | 平台账号模块、媒体上传、抖音浏览器采集 |
 | `xhs_research.py` | 小红书公开笔记标识、搜索筛选、正文与可见评论的字段转换 | 搜索、选题、报告 |
 | `weixin_drafts.py` | 公众号 API 调用、草稿和指标投影、凭据读取及 Windows 加密保存 | 平台账号模块 |
+| `comment_snapshots.py` | 抖音评论翻页、去重及进度，作品评论快照和关联 AI 总结的原子裁剪 | 单条分析、对标报告、演示数据 |
 | `comment_analysis.py` | 主题关键词编译、评论标签、常客识别、热词和公开字段裁剪 | 评论区、关心点、平台观众分析、视频快照 |
 | `server.py` | 启动装配、本机路由表、轮询、抖音官方 CLI、搜索和评论区采集、四类分析工作流、演示数据 | 启动脚本及本机 HTTP 服务 |
 | `dashboard_http.py` | 回环 HTTP、静态资源、令牌和请求来源校验、JSON 与上传流分发 | 启动入口 |

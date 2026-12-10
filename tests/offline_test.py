@@ -446,8 +446,21 @@ check(mid["job"]["state"] == "running" and mid["job"]["fetched"] == 50 and mid["
 check(server.api_analysis_start({"id": VID}) == {"vid": VID, "started": True} and len(CALLS) - n0 == 2,
       "拉的过程中再点同一条，不会多起一份")
 check(server.api_analysis_start({"id": "7000000000000000002"})[0] == 409, "一条还在拉，另一条先不让开始")
-PAGE_HOLD[0] = False
-GATE2.set()
+joined = threading.Event()
+finished = server.VC_JOBS[VID]["finished"]
+original_wait = finished.wait
+def observed_wait(timeout):
+    joined.set()
+    return original_wait(timeout)
+with patch.object(finished, "wait", side_effect=observed_wait), ThreadPoolExecutor(max_workers=1) as pool:
+    bench = server.Task(-1, "bench", {})
+    pending = pool.submit(server.bench_comments, bench, VID, META)
+    try:
+        check(joined.wait(2), "并发对标等待同一作品正在进行的评论采集")
+    finally:
+        PAGE_HOLD[0] = False
+        GATE2.set()
+    check(pending.result(timeout=6)["fetched"] == 299 and bench.cli_calls == 0, "对标复用采集结果，不重复调平台")
 for _ in range(200):
     if server.VC_JOBS[VID]["state"] in ("done", "error"):
         break
@@ -485,14 +498,23 @@ for k in range(3):   # 再重新分析 3 次（把时间往前拨过冷却期）
 hist = server.api_analysis({"id": VID})["snapshot"]["history"]
 check(len(hist) == 3 and hist == sorted(hist, reverse=True)
       and server.db.one("SELECT COUNT(*) AS n FROM vc_snapshots WHERE vid=?", (VID,))["n"] == 3, "同一条视频只留最近 3 次快照")
+server.db.execute("""CREATE TEMP TRIGGER fail_trim BEFORE DELETE ON vc_snapshots
+                  BEGIN SELECT RAISE(ABORT, 'simulated trim failure'); END""")
+try:
+    server.comment_snapshots.save(VID, META, [], None)
+except sqlite3.IntegrityError:
+    pass
+finally:
+    server.db.execute("DROP TRIGGER fail_trim")
+check(server.api_analysis({"id": VID})["snapshot"]["history"] == hist, "快照写入与旧历史裁剪一起回滚")
 ERR_AT["7000000000000000003"] = 0
 server.api_analysis_start({"id": "7000000000000000003"})
 check(wait_done("7000000000000000003") == "error" and "太频繁" in server.api_analysis({"id": "7000000000000000003"})["job"]["err"]
-      and server.vc_latest("7000000000000000003") is None, "第一页就失败：报出原因，不存空快照")
+      and server.comment_snapshots.latest("7000000000000000003") is None, "第一页就失败：报出原因，不存空快照")
 ERR_AT["7000000000000000004"] = 100
 server.api_analysis_start({"id": "7000000000000000004"})
-check(wait_done("7000000000000000004") == "done" and server.vc_latest("7000000000000000004")["fetched"] == 99
-      and "第 3 页" in server.vc_latest("7000000000000000004")["note"], "拉到一半失败：先用已经拿到的，并注明只拉到第几页")
+check(wait_done("7000000000000000004") == "done" and server.comment_snapshots.latest("7000000000000000004")["fetched"] == 99
+      and "第 3 页" in server.comment_snapshots.latest("7000000000000000004")["note"], "拉到一半失败：先用已经拿到的，并注明只拉到第几页")
 
 # -- 分析内容：一个设计好的小评论区
 T0 = int(time.time()) - 86400
@@ -571,9 +593,9 @@ check(idea["analysis"]["n"] == 9 and idea["analysis"]["top"][0] == {"name": "要
 server.api_idea({"vid": S2, "remove": True})
 server.db.execute("UPDATE vc_snapshots SET title='' WHERE vid='7000000000000000004'")
 server.api_analysis_title({"id": "7000000000000000004", "title": "  粘链接的那条  "})
-check(server.vc_latest("7000000000000000004")["title"] == "粘链接的那条", "粘链接分析的可以自己起名字")
+check(server.comment_snapshots.latest("7000000000000000004")["title"] == "粘链接的那条", "粘链接分析的可以自己起名字")
 server.api_analysis_delete({"id": "7000000000000000004"})
-check(server.vc_latest("7000000000000000004") is None and server.api_analysis({"id": "7000000000000000004"})[0] == 404,
+check(server.comment_snapshots.latest("7000000000000000004") is None and server.api_analysis({"id": "7000000000000000004"})[0] == 404,
       "分析结果可以删掉")
 server.GATE.run = inner_run
 
@@ -692,7 +714,7 @@ check(res["suggestions"] == [{"title": "普通人用 AI 赚到第一笔钱的 3 
       "建议里不合格式的被丢掉，多余字段不留")
 row = server.db.one("SELECT * FROM vc_ai WHERE vid=?", (S2,))
 check(row["model"] == "deepseek-flash" and row["prompt_tokens"] == 5000 and row["completion_tokens"] == 800
-      and row["cache_tokens"] == 1000 and row["sent"] == 9 and row["snapshot_id"] == server.vc_latest(S2)["id"],
+      and row["cache_tokens"] == 1000 and row["sent"] == 9 and row["snapshot_id"] == server.comment_snapshots.latest(S2)["id"],
       "结果和这份快照关联着存：模型名、token 用量、发了几条")
 WED_10 = int(time.mktime(time.strptime("2026-12-02 10:00", "%Y-%m-%d %H:%M")))   # 这台机器是北京时间
 SUN_10 = int(time.mktime(time.strptime("2026-12-06 10:00", "%Y-%m-%d %H:%M")))
@@ -725,7 +747,7 @@ REPLY[:] = [reply(GOOD.replace("大家最关心", "重新总结："))]
 r = server.api_analysis_ai({"id": S2, "fresh": True})
 check(r["cached"] is False and r["ai"]["result"]["conclusion"].startswith("重新总结：")
       and server.api_analysis({"id": S2})["ai"]["result"]["conclusion"].startswith("重新总结："), "点「重新总结」才会再调，看到的是最新一次")
-big = server.ai_messages(server.vc_latest(VID))
+big = server.ai_messages(server.comment_snapshots.latest(VID))
 lines = big[0][1]["content"].split("\n")
 nums = [int(l[1:l.index("]")]) for l in lines if l.startswith("[")]
 check(len(big[1]) == 200 and nums == sorted(nums, reverse=True) and nums[0] == 1000, "评论多的时候只发点赞最高的 200 条")
