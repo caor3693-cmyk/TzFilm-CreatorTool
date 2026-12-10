@@ -3,7 +3,8 @@
 import json
 import time
 
-from input_values import cut, https_only, share_link, to_int
+from input_values import cut, to_int
+from work_references import https_only, share_link
 
 
 SEARCH_FRESH = 6 * 3600       # 同一个搜索 6 小时内直接用上次的结果

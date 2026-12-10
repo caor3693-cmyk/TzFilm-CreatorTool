@@ -8,6 +8,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 import xhs_research
+from work_references import note_key
 
 
 class XiaohongshuWorkspace(unittest.TestCase):
@@ -52,7 +53,7 @@ class XiaohongshuWorkspace(unittest.TestCase):
                 self.assertTrue(server.api_idea({"add": item})["ok"])
                 self.assertEqual(len(server.api_ideas({"platform": "xiaohongshu"})["ideas"]), 1)
                 self.assertFalse(server.api_ideas({})["ideas"])
-                self.assertIsNone(xhs_research.note_key("https://example.com/explore/" + key))
+                self.assertIsNone(note_key("https://example.com/explore/" + key))
                 self.assertEqual(server.api_ideas_export({"platform": "xiaohongshu"})["n"], 1)
                 server.platforms._save_browser_snapshot(profile, "xiaohongshu", {"account": {"id": "creator", "name": "考研博主", "followers": 88}, "items": [{"id": key, "title": "数学复盘", "comments": "1"}]})
                 row = {"cid": "reader-q", "nick": "读者", "text": "数学该怎么复盘？", "uid": "reader", "digg": 1, "is_me": False, "parent": "", "first_seen": 90}

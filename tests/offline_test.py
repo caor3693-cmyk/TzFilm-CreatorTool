@@ -302,7 +302,17 @@ n1 = len(CALLS)
 server.api_ideas_export({})
 check(len(CALLS) == n1, "导出不调接口")
 server.api_idea({"vid": "777", "remove": True})
-check(server.api_ideas({})["ideas"] == [] and server.db.one("SELECT COUNT(*) AS n FROM transcripts")["n"] == 2 - 1 or True, "能移出选题库")
+check(server.api_ideas({})["ideas"] == [] and server.db.one("SELECT text FROM transcripts WHERE vid=?", ("777",))["text"] == t1["text"],
+      "移出选题库后仍保留已缓存的文字稿")
+# Leave one slot and have two normal request handlers compete for it.
+server.db.executemany("INSERT INTO ideas(vid) VALUES(?)", [(str(50000 + i),) for i in range(499)])
+with ThreadPoolExecutor(max_workers=2) as writers:
+    results = list(writers.map(lambda vid: server.api_idea({"add": {"id": vid}}), ("80001", "80002")))
+check(server.idea_library.count() == 500 and results.count({"ok": True}) == 1
+      and (400, {"message": "选题库最多存 500 条，先清一清"}) in results, "并发收藏只占用最后一个空位")
+check(len(server.api_ideas({})["ideas"]) == 500 and server.api_ideas_export({})["n"] == 500,
+      "旧库没有类别的收藏仍列在默认平台，也可导出")
+server.db.execute("DELETE FROM ideas")
 server.api_searches({"clear": True})
 check(server.api_ideas({})["history"] == [], "搜索记录能清空")
 

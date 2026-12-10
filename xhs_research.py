@@ -1,28 +1,9 @@
 """Normalize read-only Xiaohongshu search, note and discussion data for research."""
 import hashlib
-import re
-from urllib.parse import parse_qs, urlsplit
 
 import platform_bridge
 from input_values import compact_count
-
-
-NOTE_ID = re.compile(r"xhs-[a-f0-9]{24}")
-
-
-def note_key(link):
-    try:
-        u = urlsplit(str(link))
-        if u.scheme != "https" or u.netloc not in ("www.xiaohongshu.com", "xiaohongshu.com"):
-            return None
-        match = re.fullmatch(r"/(?:explore|note|search_result|discovery/item|user/profile/[^/]+)/([a-f0-9]{24})/?", u.path)
-        return "xhs-" + match[1] if match else None
-    except ValueError:
-        return None
-
-
-def signed_link(link):
-    return bool(note_key(link) and parse_qs(urlsplit(link).query).get("xsec_token"))
+from work_references import note_key, signed_link
 
 
 def read(profile, action, *args):

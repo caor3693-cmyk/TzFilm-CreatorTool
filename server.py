@@ -48,7 +48,9 @@ try:
     )
     from douyin_result import biz_ok, body, err_text, inner
     from comment_snapshots import CommentSnapshots, VC_CAP, collect_douyin_comments
-    from input_values import cut, fmt_wan, https_only, share_link, to_int
+    from input_values import cut, fmt_wan, to_int
+    from work_references import NOTE_ID, https_only, note_key, share_link, signed_link
+    from idea_library import IdeaLibrary
     from research_cache import ResearchCache
     from report_history import AN_KINDS, ReportHistory
     from analysis_jobs import AnalysisJobs, Cancelled
@@ -264,6 +266,7 @@ def first_url(o):
 
 # ---------------------------------------------------------------- DB
 db = Store()
+idea_library = IdeaLibrary(db)
 comment_snapshots = CommentSnapshots(db)
 research_cache = ResearchCache(db)
 report_history = ReportHistory(db)
@@ -864,7 +867,7 @@ def api_state(_qs):
                                "err": POLL[n]["err"], "every": INTERVALS[n]} for n in TASK_ORDER}},
         "recent_n": RECENT_WORKS,
         "snippets": [dict(r) for r in db.query("SELECT id, text, uses FROM snippets ORDER BY uses DESC, id ASC LIMIT 60")],
-        "ideas_n": db.one("SELECT COUNT(*) AS n FROM ideas")["n"],
+        "ideas_n": idea_library.count(),
         # 评论多了、点赞变了、回复了、改了关键词，这个值就变，网页据此决定要不要重算「观众关心点」
         "insight_rev": f"{rev['n']}-{rev['m']}-{rev['d']}-{rev2['n']}-{topics_ts['ts'] if topics_ts else 0}",
         "sys": sys_info(),
@@ -1143,8 +1146,7 @@ def api_search(qs):
             return error.status, error.payload()
         for item in items:
             research_cache.save_video(item, "")
-        db.execute("INSERT INTO searches(q,kind,sort,period,n,ts) VALUES(?,?,?,?,?,?)",
-                   (kw, "xhs:" + kind, sort, pt, len(items), int(time.time())))
+        idea_library.record_search(kw, kind, sort, pt, len(items), xhs=True)
         return {"items": items, "has_more": False}
     if DEMO:
         return demo_search(kind, kw, sort, pt, cursor)
@@ -1163,9 +1165,7 @@ def api_search(qs):
     b = body(d) or {}
     items = norm_search(kind, b)
     if cursor == "0":  # 只记第一页，翻页不重复记
-        db.execute("INSERT INTO searches(q, kind, sort, period, n, ts) VALUES(?,?,?,?,?,?)",
-          (kw, kind, sort, pt, len(items), int(time.time())))
-        db.execute("DELETE FROM searches WHERE id <= (SELECT MAX(id) FROM searches) - 300")
+        idea_library.record_search(kw, kind, sort, pt, len(items))
     return {"items": items, "cursor": b.get("cursor") or 0, "has_more": bool(b.get("has_more")),
             "search_id": b.get("search_id") or sid}
 
@@ -1196,7 +1196,7 @@ def api_videotext(qs):
 
 def api_videocomments(qs):
     iid = qs.get("id", "")
-    if xhs_research.NOTE_ID.fullmatch(iid) and not DEMO:
+    if NOTE_ID.fullmatch(iid) and not DEMO:
         try:
             rows = xhs_research.comments(platforms.preferred_profile(), (research_cache.video(iid) or {}).get("link"))
             return {"comments": rows, "total": None}
@@ -1324,87 +1324,34 @@ def api_snippet(b):
     return {"ok": True, "id": sid}
 
 
-def api_ideas(_qs):
-    """选题库 + 最近搜过的词。"""
-    ideas = [dict(r) for r in db.query("""SELECT i.vid, i.kind, i.title, i.author, i.likes, i.duration, i.ctime, i.link, i.cover,
-                                     i.note, i.keyword, i.ts, t.chars AS text_chars, t.ts AS text_ts
-                                   FROM ideas i LEFT JOIN transcripts t ON t.vid=i.vid ORDER BY i.ts DESC, i.id DESC""")]
-    xhs = _qs.get("platform") == "xiaohongshu"
-    ideas = [i for i in ideas if (i["kind"] == "xhs") == xhs]
-    hist = [dict(r) for r in db.query("""SELECT q,kind,sort,period,MAX(ts) AS ts FROM searches
-            WHERE (kind LIKE 'xhs:%')=? GROUP BY q,kind ORDER BY ts DESC LIMIT 12""", (int(xhs),))]
-    for row in hist:
-        row["kind"] = row["kind"].removeprefix("xhs:")
-    analyses = [a for a in vc_all() if bool(xhs_research.NOTE_ID.fullmatch(a["vid"])) == xhs]
-    by_vid = {a["vid"]: a for a in analyses}
-    for it in ideas:   # 分析过评论区的，带一行摘要
-        it["analysis"] = by_vid.get(it["vid"])
-    return {"ideas": ideas, "history": hist, "analyses": analyses}
+def api_ideas(qs):
+    return idea_library.view(qs.get("platform") == "xiaohongshu", vc_all())
 
 
 def api_idea(b):
-    """选题库：收藏一条搜索结果 / 取消收藏 / 写备注。"""
-    vid = str(b.get("vid") or "")
     add = b.get("add")
     if isinstance(add, dict):
-        vid = str(add.get("id") or "")
-        xhs = bool(xhs_research.NOTE_ID.fullmatch(vid))
-        if not vid.isdigit() and not (xhs and xhs_research.note_key(add.get("link")) == vid):
-            return 400, {"message": "这条没法收藏"}
-        if db.one("SELECT COUNT(*) AS n FROM ideas")["n"] >= 500:
-            return 400, {"message": "选题库最多存 500 条，先清一清"}
-        db.execute("""INSERT OR IGNORE INTO ideas(vid, kind, title, author, likes, duration, ctime, link, cover, note, keyword, ts)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-          (vid, "xhs" if xhs else "note" if add.get("kind") == "note" else "video", str(add.get("title") or "")[:300],
-           str(add.get("author") or "")[:60], to_int(add.get("likes")), to_int(add.get("duration")),
-           to_int(add.get("ctime")), https_only(add.get("link")) or ("" if DEMO else share_link(vid)), https_only(add.get("cover")),
-           "", str(b.get("keyword") or "").strip()[:50], int(time.time())))
-        return {"ok": True}
-    if not (vid.isdigit() or xhs_research.NOTE_ID.fullmatch(vid)):
+        error = idea_library.add(add, b.get("keyword"), demo=DEMO)
+        return (400, {"message": error}) if error else {"ok": True}
+    vid = str(b.get("vid") or "")
+    if not (vid.isdigit() or NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
     if b.get("remove"):
-        db.execute("DELETE FROM ideas WHERE vid=?", (vid,))
+        idea_library.remove(vid)
     elif "note" in b:
-        db.execute("UPDATE ideas SET note=? WHERE vid=?", (str(b.get("note") or "").strip()[:300], vid))
+        idea_library.set_note(vid, b["note"])
     else:
         return 400, {"message": "参数不对"}
     return {"ok": True}
 
 
-def api_ideas_export(_qs):
-    """把选题库导出成 Markdown（带上本机已经缓存的文字稿，不会为了导出再去调接口）。"""
-    rows = db.query("""SELECT i.*, t.text AS ttext, t.chars AS tchars FROM ideas i LEFT JOIN transcripts t ON t.vid=i.vid
-                ORDER BY i.ts DESC, i.id DESC""")
-    rows = [r for r in rows if (r["kind"] == "xhs") == (_qs.get("platform") == "xiaohongshu")]
-    day = lambda ts: time.strftime("%Y-%m-%d", time.localtime(ts)) if ts else "—"  # noqa: E731
-    out = [f"# 选题库（{time.strftime('%Y-%m-%d %H:%M')} 导出）", "", f"共 {len(rows)} 条，来自抖音工作台。", ""]
-    for n, r in enumerate(rows, 1):
-        title = " ".join((r["title"] or "（没有标题）").split())
-        out += [f"## {n}. {title}", ""]
-        out.append(f"- 作者：{r['author'] or '—'}")
-        if r["likes"] is not None:
-            out.append(f"- 点赞：{fmt_wan(r['likes'])}")
-        if r["ctime"]:
-            out.append(f"- 发布：{day(r['ctime'])}")
-        if r["duration"]:
-            sec = round(r["duration"] / 1000)
-            out.append(f"- 时长：{sec // 60}:{sec % 60:02d}")
-        out.append(f"- 链接：{r['link'] or share_link(r['vid'])}")
-        if r["keyword"]:
-            out.append(f"- 搜索词：{r['keyword']}")
-        out.append(f"- 收藏于：{day(r['ts'])}")
-        if r["note"]:
-            out.append(f"- 备注：{' '.join(r['note'].split())}")
-        if r["ttext"]:
-            out += ["", f"**文字稿**（{r['tchars']} 字，抖音自动语音转写，会有错字）", "", r["ttext"]]
-        out.append("")
-    return {"markdown": "\n".join(out), "n": len(rows),
-            "filename": f"选题库_{time.strftime('%Y-%m-%d')}.md"}
+def api_ideas_export(qs):
+    return idea_library.export(qs.get("platform") == "xiaohongshu")
 
 
 def api_searches(b):
     if b.get("clear"):
-        db.execute("DELETE FROM searches WHERE (kind LIKE 'xhs:%')=?", (int(b.get("platform") == "xiaohongshu"),))
+        idea_library.clear_history(b.get("platform") == "xiaohongshu")
         return {"ok": True}
     return 400, {"message": "参数不对"}
 
@@ -1509,7 +1456,7 @@ def parse_video_ref(text):
 def vc_meta(vid, given=None):
     """这条视频的标题 / 作者 / 链接：优先用网页带过来的，其次选题库里的，再次上一次快照里的。"""
     g = given or {}
-    idea = db.one("SELECT title, author, link, likes FROM ideas WHERE vid=?", (vid,))
+    idea = idea_library.metadata(vid)
     old = comment_snapshots.latest(vid)
     work = db.one("SELECT label,source_title FROM works WHERE item_id=?", (vid,))
     if work:
@@ -1529,7 +1476,7 @@ def vc_fetch(vid, meta):
     """Collect the interactive sample and leave its final progress visible to the page."""
     job = VC_JOBS[vid]
     try:
-        if xhs_research.NOTE_ID.fullmatch(vid):
+        if NOTE_ID.fullmatch(vid):
             rows = xhs_research.comments(meta["profile"], meta["link"])[:VC_CAP]
             total, note = None, "小红书网页版可见的一级评论，最多 50 条。"
         else:
@@ -1550,22 +1497,22 @@ def api_analysis_start(b):
     vid = str(b.get("id") or "")
     if not vid and b.get("platform") == "xiaohongshu":
         link = str(b.get("input") or "")
-        vid = xhs_research.note_key(link)
-        if not vid or not xhs_research.signed_link(link):
+        vid = note_key(link)
+        if not vid or not signed_link(link):
             return 400, {"message": "请复制小红书网页版的完整笔记链接。"}
         b = {**b, "link": link}
     if not vid:
         vid, err = parse_video_ref(b.get("input"))
         if err:
             return 400, {"message": err}
-    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
+    if not (VID_RE.fullmatch(vid) or NOTE_ID.fullmatch(vid)):
         return 400, {"message": "作品 ID 不对"}
     meta = vc_meta(vid, {k: b.get(k) for k in ("title", "author", "link", "likes")})
-    if xhs_research.NOTE_ID.fullmatch(vid):
+    if NOTE_ID.fullmatch(vid):
         link = meta.get("link")
-        if xhs_research.note_key(link) != vid:
+        if note_key(link) != vid:
             link = (research_cache.video(vid) or {}).get("link")
-        if not xhs_research.signed_link(link) or xhs_research.note_key(link) != vid:
+        if not signed_link(link) or note_key(link) != vid:
             return 400, {"message": "请重新选择含完整链接的小红书笔记。"}
         meta.update(profile=platforms.preferred_profile(), link=link)
     with VC_LOCK:
@@ -1600,7 +1547,7 @@ def vc_classified(comments, author, which, *, timed=True):
 
 
 def vc_pool(snap, which="general"):
-    items = vc_classified(json.loads(snap["data"] or "[]"), snap["author"], which, timed=not xhs_research.note_key(snap["link"] if "link" in snap.keys() else ""))
+    items = vc_classified(json.loads(snap["data"] or "[]"), snap["author"], which, timed=not note_key(snap["link"] if "link" in snap.keys() else ""))
     skipped = {"emoji": 0, "batchy": 0, "author": 0}
     pool = []
     for c in items:
@@ -1693,7 +1640,7 @@ def vc_job_public(vid):
 def api_analysis(qs):
     """看一条视频的评论区分析。正在拉的话带上进度；拉过的带上快照信息、关键词分析、AI 总结（有的话）。"""
     vid, which = qs.get("id", ""), qs.get("set", "general")
-    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)) or which not in VC_SETS:
+    if not (VID_RE.fullmatch(vid) or NOTE_ID.fullmatch(vid)) or which not in VC_SETS:
         return 400, {"message": "参数不对"}
     job, snap = vc_job_public(vid), comment_snapshots.latest(vid)
     if not snap and not job:
@@ -1717,7 +1664,7 @@ def vc_all():
 def api_analysis_title(b):
     """给粘链接分析的视频起个名字（那种拿不到标题）。"""
     vid = str(b.get("id") or "")
-    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
+    if not (VID_RE.fullmatch(vid) or NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
     db.execute("UPDATE vc_snapshots SET title=? WHERE vid=?", (" ".join(str(b.get("title") or "").split())[:300], vid))
     return {"ok": True}
@@ -1725,7 +1672,7 @@ def api_analysis_title(b):
 
 def api_analysis_delete(b):
     vid = str(b.get("id") or "")
-    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
+    if not (VID_RE.fullmatch(vid) or NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
     with VC_LOCK:
         j = VC_JOBS.get(vid)
@@ -1739,7 +1686,7 @@ def api_analysis_delete(b):
 def api_analysis_export(qs):
     """把分析结果导出成 Markdown，方便发给你常用的 AI 助手做更深的总结。只用存下的数据，不调接口。"""
     vid, which = qs.get("id", ""), qs.get("set", "general")
-    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)) or which not in VC_SETS:
+    if not (VID_RE.fullmatch(vid) or NOTE_ID.fullmatch(vid)) or which not in VC_SETS:
         return 400, {"message": "参数不对"}
     snap = comment_snapshots.latest(vid)
     if not snap:
@@ -1958,7 +1905,7 @@ def api_analysis_ai(b):
     if DEMO:
         return demo_vc_ai(b)
     vid = str(b.get("id") or "")
-    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
+    if not (VID_RE.fullmatch(vid) or NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
     snap = comment_snapshots.latest(vid)
     if not snap:
@@ -2220,11 +2167,11 @@ def analysis_params(kind, b):
         for raw in (p.get("vids") if isinstance(p.get("vids"), list) else [])[:8]:
             if p.get("platform") == "xiaohongshu":
                 text = str(raw).strip()
-                vid = text if xhs_research.NOTE_ID.fullmatch(text) else xhs_research.note_key(text)
+                vid = text if NOTE_ID.fullmatch(text) else note_key(text)
                 saved = research_cache.video(vid) if vid else None
                 offered = (p.get("links") or {}).get(vid) if isinstance(p.get("links"), dict) else None
-                link = text if xhs_research.signed_link(text) else offered if vid and xhs_research.note_key(offered) == vid else (saved or {}).get("link")
-                if not vid or not xhs_research.signed_link(link):
+                link = text if signed_link(text) else offered if vid and note_key(offered) == vid else (saved or {}).get("link")
+                if not vid or not signed_link(link):
                     return None, "请从小红书网页版复制笔记的完整链接，或选择已搜索到的笔记。"
                 p.setdefault("_links", {})[vid] = link
                 err = None
@@ -3712,14 +3659,12 @@ def demo_seed():
     vids = demo_warm()
     for i, (n, note) in enumerate(((0, "开头三秒直接说处境，可以学"), (1, ""), (4, "模板可以直接拿来改"), (5, "评论区一半的人在问怎么接到第一单"), (8, ""))):
         v = vids[n]
-        db.execute("""INSERT INTO ideas(vid, kind, title, author, likes, duration, ctime, link, cover, note, keyword, ts)
-             VALUES(?,'video',?,?,?,?,?,'','',?,?,?)""",
-          (v["id"], v["title"], v["author"], v["likes"], v["duration"], v["ctime"], note, DEMO_PARAMS["radar"]["keywords"][0], now - (i + 1) * 7200))
+        idea_library.add(v, DEMO_PARAMS["radar"]["keywords"][0], demo=True, note=note, ts=now - (i + 1) * 7200)
     db.execute("INSERT OR IGNORE INTO transcripts(vid, text, chars, ts) VALUES(?,?,?,?)",
       (vids[4]["id"], vids[4]["text"], len(re.sub(r"\s", "", vids[4]["text"])), now - 7200))
-    db.executemany("INSERT INTO searches(q, kind, sort, period, n, ts) VALUES(?,?,?,?,?,?)",
-          [("AI 工具", "video", "1", "7", 12, now - 5400), ("口播 提词", "video", "1", "7", 12, now - 86400), ("自动字幕", "video", "0", "0", 12, now - 2 * 86400),
-           ("效率", "users", "0", "0", 4, now - 3 * 86400)])
+    for kw, kind, sort, period, n, age in (("AI 工具", "video", "1", "7", 12, 5400), ("口播 提词", "video", "1", "7", 12, 86400),
+                                          ("自动字幕", "video", "0", "0", 12, 2 * 86400), ("效率", "users", "0", "0", 4, 3 * 86400)):
+        idea_library.record_search(kw, kind, sort, period, n, ts=now - age)
     demo_vc_ai({"id": vids[0]["id"]})
     for d in range(7):       # 「今天调了多少次接口」那一栏：给前几天也编上数
         day, part = time.strftime("%Y-%m-%d", time.localtime(now - d * 86400)), ((now - time.timezone) % 86400) / 86400 if d == 0 else 1
@@ -3813,8 +3758,7 @@ def demo_search(kind, kw, sort, pt, cursor):
     start = int(cursor)
     page = items[start:start + 12]
     if cursor == "0":
-        db.execute("INSERT INTO searches(q, kind, sort, period, n, ts) VALUES(?,?,?,?,?,?)", (kw, kind, sort, pt, len(page), now))
-        db.execute("DELETE FROM searches WHERE id <= (SELECT MAX(id) FROM searches) - 300")
+        idea_library.record_search(kw, kind, sort, pt, len(page))
     more = start + 12 < len(items)
     return {"items": page, "cursor": start + 12 if more else 0, "has_more": more, "search_id": "demo", "demo": True}
 
@@ -3889,7 +3833,7 @@ def demo_vc_start(b):
         vid, err = parse_video_ref(b.get("input"))
         if err:
             return 400, {"message": err}
-    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
+    if not (VID_RE.fullmatch(vid) or NOTE_ID.fullmatch(vid)):
         return 400, {"message": "作品 ID 不对"}
     if comment_snapshots.latest(vid) and not b.get("fresh"):
         return {"vid": vid, "cached": True}
@@ -3903,7 +3847,7 @@ def demo_vc_start(b):
 def demo_vc_ai(b):
     """演示里的「AI 总结」：不调 DeepSeek。照这份快照本机数出来的主题，拼一份示例总结（原话都是快照里真有的评论）。"""
     vid = str(b.get("id") or "")
-    if not (VID_RE.fullmatch(vid) or xhs_research.NOTE_ID.fullmatch(vid)):
+    if not (VID_RE.fullmatch(vid) or NOTE_ID.fullmatch(vid)):
         return 400, {"message": "参数不对"}
     snap = comment_snapshots.latest(vid)
     if not snap:
