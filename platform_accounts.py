@@ -27,8 +27,9 @@ def _xhs_comments_key(profile, item):
 
 
 class PlatformAccounts:
-    def __init__(self, db, data_dir, is_demo):
+    def __init__(self, db, data_dir, is_demo, on_catalogue=None):
         self._db = db
+        self._on_catalogue = on_catalogue
         self._data_dir = data_dir
         self._is_demo = is_demo
         self._sync_lock = threading.Lock()
@@ -88,6 +89,8 @@ class PlatformAccounts:
             self._db.set(_browser_snapshot_key(profile, platform), snapshot)
             if select:
                 self._db.set(f"opencli:selected:{platform}", profile)
+                if platform == "douyin" and self._on_catalogue:
+                    self._on_catalogue(profile, snapshot)
         return snapshot
 
     def _weixin_connection_path(self):

@@ -54,6 +54,10 @@ CREATE TABLE IF NOT EXISTS vid_cache (vid TEXT PRIMARY KEY, title TEXT, author T
 CREATE TABLE IF NOT EXISTS vid_ai (vid TEXT PRIMARY KEY, ts INTEGER, model TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS search_cache (key TEXT PRIMARY KEY, ts INTEGER, data TEXT);
 CREATE TABLE IF NOT EXISTS cm_cache (vid TEXT PRIMARY KEY, ts INTEGER, data TEXT);
+CREATE TABLE IF NOT EXISTS creation_samples (
+    scope TEXT, item TEXT, published INTEGER, hours INTEGER, ts INTEGER,
+    plays INTEGER, likes INTEGER, saves INTEGER, shares INTEGER, comments INTEGER, duration INTEGER,
+    PRIMARY KEY (scope, item, published, hours));
 """
 # 老库升级：只加列，不删不改。启动时自动补上。
 ADD_COLUMNS = [("works", "published_at", "INTEGER"), ("works", "publication_state", "TEXT"),
