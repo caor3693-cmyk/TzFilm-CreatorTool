@@ -28,7 +28,17 @@ def lead(kind, ref, text, reason='', stamp=0, work=''):
             title = books[0] + ' 基础和强化，怎么排顺序？'
             reason = '做完第一章基础，是翻到下一章，还是接着做本章强化？'
     if not reason or reason == title:
-        if re.search('还是|哪个|哪一|区别|怎么选', text):
+        if re.search('画质|清晰度|糊了', text):
+            reason = '把原片和发布后的同一帧放大对照，看看细节丢在哪一步。'
+        elif re.search('副业|赚到钱|能回本', text):
+            reason = '用一笔真实收支，算清扣掉成本和工时后还剩多少。'
+        elif re.search('平替|带不动|配置不够', text):
+            reason = '同一个任务换个轻量工具做，比较耗时和最后的效果。'
+        elif re.search('怎么操作|详细教程|再讲细', text):
+            reason = '只重演观众卡住的那一步，停下来给他看该点哪里。'
+        elif re.search('划算|年卡|月卡', text):
+            reason = '按每月实际用几次算笔账，找出两种买法的分界线。'
+        elif re.search('还是|哪个|哪一|区别|怎么选', text):
             reason = '观众在两个选项间犹豫，给出一个能自己判断的条件。'
         elif re.search('怎么办|打不开|失败|不懂|不会', text):
             reason = '观众卡在具体一步，演示一次从出错到解决的过程。'
@@ -119,7 +129,7 @@ class CreationBoard:
         with self.db.transaction():
             scope = self.scope()
             board = self.db.get(scope, {'cards': []})
-            if board.get('day') != today.isoformat():
+            if board.get('day') != today.isoformat() or not board.get('grid'):
                 self.replenish(board, today, self.sources(), int(time.time()))
                 self.db.set(scope, board)
             self.checked = today
@@ -128,9 +138,9 @@ class CreationBoard:
     def replenish(board, today, sources, now):
         week = today.strftime('%G-%V')
         cards = board['cards']
-        available = any(row['stage'] == 'option' and not row['expires'] for row in cards)
-        room = 2 if board.get('week') != week or not available else 0
-        board.update(day=today.isoformat(), week=week)
+        available = sum(row['stage'] == 'option' and not row['expires'] for row in cards)
+        room = max(0, 6 - available) if not board.get('grid') or board.get('week') != week or not available else 0
+        board.update(day=today.isoformat(), week=week, grid=True)
         known = {row['key'] for row in cards}
         def priority(item):
             return 0 if item['key'].startswith('order:') else 1 if item['key'].startswith('extra:') else 2
@@ -166,6 +176,9 @@ class CreationBoard:
             if 'search' in params or 'sources' in params:
                 return dict(scope=scope, sources=self.sources(clean(params.get('search'), 60)))
             board = self.db.get(scope, {'cards': []})
+            if 'pending' in params:
+                rows = [row for row in board['cards'] if row['stage'] in ('pending', 'writing')]
+                return dict(demo=self.is_demo(), cards=sorted(rows, key=lambda row: row.get('queuedAt', 0)))
             return dict(scope=scope, cards=board['cards'], works=[dict(row) for row in self.works()])
 
     def write(self, body):
@@ -196,17 +209,22 @@ class CreationBoard:
                 if not source or (body.get('id') and (not card or card['stage'] == 'published')):
                     return 409, {'message': '来源或选题已变，请重新选择。'}
                 card = add_card(cards, source, card)
+            elif action in ('queue', 'unqueue'):
+                allowed = ('option',) if action == 'queue' else ('pending', 'writing')
+                if not card or card['stage'] not in allowed or body.get('rev') != card['rev']:
+                    return 409, {'message': '选题有更新，请重新打开选题库。'}
+                if action == 'queue':
+                    card.update(stage='pending', queuedAt=time.time(), expires=0)
+                else:
+                    card.update(stage='option')
+                    card.pop('queuedAt', None)
+                card['rev'] += 1
             elif action == 'save' and card and card['stage'] != 'published':
                 if body.get('rev') != card['rev']:
                     return 409, {'message': '选题有更新，请重新打开，避免覆盖修改。'}
                 stage = body.get('stage')
-                if not title or stage not in ('option', 'writing', 'ignored', 'published'):
+                if not title or (stage not in ('option', 'ignored', 'published') and stage != card['stage']):
                     return 400, {'message': '请检查标题和进度。'}
-                if stage == 'writing':
-                    for other in cards:
-                        if other['stage'] == 'writing' and other != card:
-                            other.update(stage='option', rev=other['rev'] + 1)
-                    card['expires'] = 0
                 if stage == 'published':
                     work = next((row for row in self.works() if row['item_id'] == body.get('itemId')), None)
                     if not work or any(row.get('itemId') == work['item_id'] for row in cards):
@@ -218,8 +236,8 @@ class CreationBoard:
                             goal=clean(body.get('goal')), metric=clean(body.get('metric')), rev=card['rev'] + 1)
             else:
                 return 400, {'message': '请重新选择一张可编辑的卡。'}
-            if action != 'save' and (card['stage'] == 'ignored' or 0 < card['expires'] <= time.time()):
-                if card['stage'] != 'published':
-                    card.update(stage='option', expires=0, rev=card['rev'] + 1)
+            if action in ('manual', 'review', 'attach') and (card['stage'] == 'ignored' or
+                    (card['stage'] == 'option' and 0 < card['expires'] <= time.time())):
+                card.update(stage='option', expires=0, rev=card['rev'] + 1)
             self.db.set(scope, board)
             return dict(id=card['id'], cards=cards)

@@ -381,7 +381,7 @@ function renderPageSub() {
     const n = sumAuto('new'), qn = sumAuto('unanswered'), fetched = autoWorks().some((w) => w.polled);
     sub = !fetched ? '还没拉到评论' : (n ? n + ' 条新评论' : '没有新评论') + ' ' + (qn ? qn + ' 个提问还没回' : '提问都回了');
   } else if (TAB === 'research' && S) {
-    sub = $('#research-references').hidden ? '从观众的问题里，选下一条要拍的。' : '找参考 · 搜索、收藏和评论区分析';
+    sub = $('#research-references').hidden ? '点选题卡加入待写稿，想写时再去 Codex。' : '找参考 · 搜索、收藏和评论区分析';
   } else if (PURPOSE[TAB]) {
     sub = PURPOSE[TAB];
   }

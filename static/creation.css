@@ -6,11 +6,28 @@
 .creation-status, .creation-hint { color:var(--ink-2); font-size:var(--t-meta); line-height:1.55; }
 .creation-title { font:700 var(--t-head)/1.32 var(--font-display); }
 .creation-action { margin-top:auto; color:var(--blue-ink); font-weight:600; }
-.creation-main { --face:var(--face-ai); padding:clamp(26px,3.2vw,48px); margin:24px 0 44px; }
-.creation-main .creation-title { font-size:clamp(26px,3vw,44px); }
-.creation-main .creation-hint { font-size:var(--t-item); }
-.creation-main .creation-status { color:var(--blue-ink); }
-.creation-main .creation-action { background:var(--ink); color:var(--paper); padding:10px 20px; border-radius:var(--r-pill); margin-top:10px; }
+.topic-grid { grid-template-columns:repeat(3,minmax(0,1fr)); gap:32px 26px; }
+.topic-tile { min-width:0; }
+.topic-tile.selected { --face:var(--face-ai); --face-edge:var(--blue-ink); }
+.topic-tile .creation-card { background:transparent; border:0; border-radius:inherit; height:100%; min-height:206px; padding:24px 26px; gap:10px; transform-style:preserve-3d; }
+.topic-tile .creation-title { transform:translateZ(12px); font-size:clamp(21px,1.55vw,30px); }
+.topic-tile .creation-status { padding-right:32px; color:var(--ink-3); }
+.topic-tile.selected .creation-status { color:var(--blue-ink); }
+.topic-tile .creation-title, .topic-tile .creation-hint { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+.topic-tile .creation-action { font-size:var(--t-meta); padding-top:6px; }
+.topic-more { position:absolute; top:12px; right:12px; width:44px; height:44px; border:0; background:transparent; border-radius:50%; color:var(--ink-2); font-weight:700; letter-spacing:2px; }
+.topic-more:hover, .topic-more:focus-visible { color:var(--ink); background:var(--paper-3); }
+@media (hover:hover) {
+  .topic-tile:not(.selected):hover::before { background:var(--face-2); }
+  .topic-tile:hover { z-index:1; }
+}
+@media (max-width:1020px) { .topic-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media (max-width:680px) {
+  .topic-grid { grid-template-columns:minmax(0,1fr); gap:24px; }
+  .topic-tile .creation-card { padding:20px 22px; min-height:170px; gap:8px; }
+  .creation-bar .seg { width:100%; }
+  .creation-bar .seg button { flex:1; }
+}
 #creation-content details { margin:18px 0; color:var(--ink-2); overflow-wrap:anywhere; }
 #creation-content summary { cursor:pointer; padding:8px 0; }
 #creation-content details .link, #creation-list .link { display:block; padding:14px 0; border-bottom:1px solid var(--rule-2); width:100%; text-align:left; white-space:normal; overflow-wrap:anywhere; }
