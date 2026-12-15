@@ -10,6 +10,8 @@
 <title>抖音工作台</title>
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/creation.css">
+<link rel="stylesheet" href="/static/work-review.css">
 </head>
 <body>
 <a class="skip" href="#main">跳到正文</a>
@@ -235,6 +237,19 @@
 
       <!-- 选题库：搜索、收藏、单条视频的评论区分析 -->
       <section id="view-research" class="view">
+        <div id="creation" hidden>
+          <div class="creation-bar">
+            <div class="seg" role="group" aria-label="创作进度">
+              <button data-board="home">我的选题</button><button data-board="published">已发布</button>
+            </div>
+            <span class="spacer"></span>
+            <button class="btn ghost sm" data-board="refs">找参考</button>
+            <button class="btn primary sm" data-board="new">＋ 记想法</button>
+          </div>
+          <div id="creation-content"></div>
+          <div id="creation-reviews" hidden></div>
+        </div>
+        <div id="research-references">
         <div class="panel first">
           <form id="s-form" class="s-form">
             <input id="s-q" name="q" placeholder="搜关键词，比如：AI 数字人" maxlength="50" autocomplete="off" required aria-label="搜索关键词">
@@ -258,7 +273,7 @@
         <div class="subtabs">
           <div class="seg" id="r-tabs" role="group" aria-label="看什么">
             <button type="button" data-v="results" class="on">搜索结果</button>
-            <button type="button" data-v="lib">选题库<span class="cnt" id="lib-n">0</span></button>
+            <button type="button" data-v="lib">收藏<span class="cnt" id="lib-n">0</span></button>
             <button type="button" data-v="vc">评论区分析<span class="cnt" id="vc-n">0</span></button>
           </div>
           <span class="spacer"></span>
@@ -277,6 +292,7 @@
           </form>
           <p class="note" id="vc-explain">点了才会去拉：每条视频拉最热的 300 条评论，大约 20 秒。结果存在本机，再打开不用重新拉。</p>
           <div id="vc-list"></div>
+        </div>
         </div>
       </section>
 
@@ -386,6 +402,8 @@
 <script src="/static/platforms.js"></script>
 <script src="/static/app.js"></script>
 <script src="/static/analysis.js"></script>
+<script src="/static/work-review.js"></script>
+<script src="/static/creation.js"></script>
 <script type="module" src="/static/motion.js"></script>
 </body>
 </html>

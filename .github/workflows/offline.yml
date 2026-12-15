@@ -29,6 +29,8 @@ jobs:
       - run: node --test tests/report_views_test.mjs tests/refresh_views_test.mjs
       - run: python -X utf8 -I tests/repair_test.py
       - run: python -X utf8 -I tests/architecture_test.py
+      - run: python -X utf8 -I tests/creation_board_test.py
+      - run: python -X utf8 -I tests/work_review_test.py
       - run: python -X utf8 -I tests/xhs_research_test.py
       - run: python -X utf8 -I tests/offline_test.py .
       - run: python -X utf8 -I tests/demo_test.py .

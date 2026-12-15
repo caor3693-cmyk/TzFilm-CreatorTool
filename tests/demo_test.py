@@ -262,7 +262,8 @@ original_reads = {p: fn for p, fn in server.GET_ROUTES.items() if not p.startswi
 check(server.platforms.xhs_comments({})[0] == 409 and server.platforms.start_xhs_sync({})[0] == 409 and not TRIPS,
       "演示模式不会访问小红书真实账号")
 bad = [p for p, fn in original_reads.items() if isinstance(fn(ARGS.get(p, {})), tuple)]
-check(not bad and len(original_reads) == 19 and not TRIPS, "原有读接口在演示模式正常返回")
+check(not bad and len(original_reads) == 21 and {'/api/creation', '/api/work-review'} <= original_reads.keys()
+      and not TRIPS, "原有读接口和创作、复盘在演示模式正常返回")
 check(all(server.GET_ROUTES["/api/opencli"]({"platform": k})[0] == 409 for k in ("douyin", "weixin", "xiaohongshu"))
       and server.GET_ROUTES["/api/opencli/status"]({})[0] == 409 and not TRIPS,
       "演示模式里的平台接入提示切回正式工作台，一次 CLI、一次外部请求都没有")

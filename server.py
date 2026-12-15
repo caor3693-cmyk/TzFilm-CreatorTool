@@ -53,6 +53,8 @@ try:
     from input_values import compact_count, cut, fmt_wan, to_int
     from work_references import NOTE_ID, https_only, note_key, share_link, signed_link
     from idea_library import IdeaLibrary
+    from creation_board import CreationBoard
+    import work_review
     from research_cache import ResearchCache, clean_transcript
     from report_history import AN_KINDS, ReportHistory
     from analysis_jobs import AnalysisJobs, Cancelled
@@ -793,6 +795,7 @@ def poller():
                 if due(name):
                     run_task(name)
             drain_force_items()
+            creation_board.daily()
         except Exception:  # noqa: BLE001
             log("刷新循环出错", traceback.format_exc())
         WAKE.wait(5)
@@ -3557,6 +3560,14 @@ POST_ROUTES = {"/api/xhs/label": platforms.label_xhs, "/api/xhs/seen": platforms
                "/api/an/radar/candidates": api_radar_candidates, "/api/an/estimate": api_an_estimate, "/api/an/start": api_an_start, "/api/an/cancel": api_an_cancel,
                "/api/an/report/delete": api_an_report_delete, "/api/opencli/preview": api_platform_preview,
                "/api/opencli/weixin/connect": platforms.connect_weixin}
+
+creation_board = CreationBoard(db, platforms, idea_library, lambda: DEMO)
+GET_ROUTES['/api/creation'] = creation_board.read
+POST_ROUTES['/api/creation'] = creation_board.write
+work_review.install(db=db, platforms=platforms, get_routes=GET_ROUTES, post_routes=POST_ROUTES,
+                    analyze=analyze, deepseek=deepseek, is_demo=lambda: DEMO)
+
+
 def receive_platform_submission(stream, connection, total, content_type):
     if DEMO:
         return 409, {"message": "请在正式工作台里连接账号。"}

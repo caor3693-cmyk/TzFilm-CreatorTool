@@ -368,7 +368,7 @@ function renderHeader() {
   $('#ro-cli').textContent = sys.provider === 'opencli' ? 'OpenCLI' : sys.cli_version ? 'v' + sys.cli_version : '没找到';
   $('#ro-up').textContent = fmtSpan(S.now - sys.started);
   const ib = $('#tab-badge-ideas'), count = xhs ? (researchScope === 'xiaohongshu' ? IDEAS.length : 0) : S.ideas_n;
-  ib.hidden = !count; ib.textContent = count; $('#lib-n').textContent = count;
+  ib.hidden = !xhs || !count; ib.textContent = count; $('#lib-n').textContent = count;
   renderPageSub();
 }
 
@@ -381,7 +381,7 @@ function renderPageSub() {
     const n = sumAuto('new'), qn = sumAuto('unanswered'), fetched = autoWorks().some((w) => w.polled);
     sub = !fetched ? '还没拉到评论' : (n ? n + ' 条新评论' : '没有新评论') + ' ' + (qn ? qn + ' 个提问还没回' : '提问都回了');
   } else if (TAB === 'research' && S) {
-    sub = S.ideas_n ? '选题库里存了 ' + S.ideas_n + ' 条' : '搜别人怎么做，看中的存进选题库';
+    sub = $('#research-references').hidden ? '从观众的问题里，选下一条要拍的。' : '找参考 · 搜索、收藏和评论区分析';
   } else if (PURPOSE[TAB]) {
     sub = PURPOSE[TAB];
   }
@@ -1413,7 +1413,7 @@ async function loadIdeas() {
     else if (SR.items.length) renderResults();
     $('#lib-n').textContent = IDEAS.length;
     const ib = $('#tab-badge-ideas');
-    ib.hidden = !IDEAS.length;
+    ib.hidden = !scope || !IDEAS.length;
     ib.textContent = IDEAS.length;
     if (S) { if (!scope) S.ideas_n = IDEAS.length; renderPageSub(); }
   } catch (e) { /* 下次再拉 */ }
@@ -1444,6 +1444,7 @@ $('#s-hist').addEventListener('click', async (e) => {
   $('#s-q').focus();
 });
 function setRView(v) {
+  if (TAB === 'research' && !platformViews.xhsActive()) window.Creation?.references();
   RVIEW = v;
   $$('#r-tabs button').forEach((b) => b.classList.toggle('on', b.dataset.v === v));
   $('#r-results').hidden = v !== 'results';
@@ -1552,6 +1553,7 @@ function renderLib() {
         <div class="idea-note"><input class="field" data-act="note" maxlength="300" placeholder="写点备注：为什么收藏、想怎么用" value="${esc(it.note || '')}"></div>
       </div>
       <div class="idea-side">
+        ${platformViews.xhsActive() ? '' : '<button type="button" class="link" data-act="create">用于选题</button>'}
         ${it.kind === 'video' ? `<button type="button" class="link" data-act="text">${it.text_chars ? '文字稿 已存 ' + fmtInt(it.text_chars) + ' 字' : '拿文字稿'}</button>` : ''}
         <button type="button" class="link" data-act="vc">${it.analysis ? '看评论区分析' : '分析评论区'}</button>
         <button type="button" class="link" data-act="bench">做对标分析</button>
@@ -1568,6 +1570,7 @@ $('#r-lib').addEventListener('click', async (e) => {
   if (!b || !row) return;
   const it = ideaOf(row.dataset.vid);
   if (!it) return;
+  if (b.dataset.act === 'create') window.Creation?.attach(it.vid);
   const view = { id: it.vid, title: it.title, author: it.author };
   if (b.dataset.act === 'text') showText(view);
   if (b.dataset.act === 'cmts') showVideoComments(view);
@@ -1813,6 +1816,7 @@ function notifyNew() {
 let BOOTED = false;   // 刚打开页面那一次不做转场
 function switchTab(t) {
   const from = TAB;
+  if (t === 'research') return showTab(t);
   if (BOOTED && !REDUCE && from !== t && document.startViewTransition && !document.hidden && !document.documentElement.classList.contains('lk-still')) {
     /* 连着快速切页、或者页面这时正好被切到后台，转场会被浏览器跳过：页面照样换好了，只是没有动画，不算出错 */
     const vt = document.startViewTransition(() => showTab(t));
@@ -1820,6 +1824,7 @@ function switchTab(t) {
   } else showTab(t);
 }
 function showTab(t) {
+  if (t !== 'research' || platformViews.xhsActive()) window.Creation?.leave();
   if (t !== 'comments' && BACK && BACK.tab !== t) BACK = null;
   TAB = t;
   document.documentElement.dataset.tab = t;
@@ -1834,7 +1839,7 @@ function showTab(t) {
     renderWorksNav();
     loadComments();
   }
-  if (t === 'research') { prepareResearch(); loadIdeas(); }
+  if (t === 'research') { prepareResearch(); loadIdeas(); window.Creation?.enter(); }
   if (AN.pages.includes(t)) AN.show(t);
   if (t === 'avatar') loadAvatar();
   if (S) renderHeader();
@@ -1872,7 +1877,8 @@ function paletteItems(q) {
   add('动作', notifyOn() ? '关掉新评论提醒' : '打开新评论提醒', '', toggleNotify, '通知 提醒 notify');
   add('动作', '调整「观众关心点」的关键词', '', editTopics, '主题 关键词 topics');
   add('动作', '管理常用回复', '', manageSnippets, '常用 回复 snippet');
-  add('动作', '打开选题库', (S ? S.ideas_n : 0) + ' 条', () => { switchTab('research'); setRView('lib'); }, '收藏 ideas');
+  add('动作', '打开选题库', '', () => switchTab('research'), '创作 ideas');
+  add('动作', '打开收藏', (S ? S.ideas_n : 0) + ' 条', () => { switchTab('research'); setRView('lib'); }, '收藏 ideas');
   add('动作', '导出选题库（Markdown）', '', () => { switchTab('research'); setRView('lib'); exportIdeas(); }, 'export md');
   const still = document.documentElement.classList.contains('lk-still');
   add('动效', still ? '恢复完整动效' : '动效调安静（停掉背景漂移和滚动镜头）', '', () => emit('dy:still', !still), '动效 动画 motion 暂停 安静');

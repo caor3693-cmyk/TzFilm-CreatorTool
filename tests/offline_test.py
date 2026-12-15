@@ -1214,10 +1214,12 @@ LINKS_OK = ("https://www.iesdouyin.com/share/video/", "https://lf3-cdn-tos.draft
             "https://mp.weixin.qq.com/", "https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk",
             "https://v.douyin.com/", "https://platform.deepseek.com/", "https://github.com/TradingAi666/TzFilm-CreatorTool")
 check(all(u.startswith(LINKS_OK) for u in _re.findall(r"https?://[^\s'\"`)<]+", html)) and html.count('<link rel="stylesheet" href="/static/style.css">') == 1
-      and html.count('<link rel="stylesheet"') == 1 and _re.findall(r'<script src="/static/([^"]+)"></script>', html) == ["mask.js", "platforms.js", "app.js", "analysis.js"] and html.count('<script type="module" src="/static/motion.js"></script>') == 1
-      and html.count("<script") == 5 and "<script>" not in html and "<style" not in html and " style=" not in html.split("<body")[0],
-      "首页只加载本机的 1 份样式和 5 个脚本（4 个普通脚本 + 1 个动效模块），出现的外部地址只有输入框里的示例链接")
-STATIC_FILES = ("app.js", "platforms.js", "analysis.js", "mask.js", "motion.js", "world.js", "style.css")
+      and html.count('<link rel="stylesheet"') == 3 and _re.findall(r'<link rel="stylesheet" href="/static/([^"]+)">', html) == ['style.css', 'creation.css', 'work-review.css']
+      and _re.findall(r'<script src="/static/([^"]+)"></script>', html) == ["mask.js", "platforms.js", "app.js", "analysis.js", "work-review.js", "creation.js"] and html.count('<script type="module" src="/static/motion.js"></script>') == 1
+      and html.count("<script") == 7 and "<script>" not in html and "<style" not in html and " style=" not in html.split("<body")[0],
+      "首页只加载本机的 3 份样式和 7 个脚本，外部地址限白名单")
+STATIC_FILES = ("app.js", "platforms.js", "analysis.js", "mask.js", "motion.js", "world.js", "style.css",
+                "creation.js", "creation.css", "work-review.js", "work-review.css")
 for p in tuple("/static/" + n for n in STATIC_FILES) + ("/static/favicon.svg", "/static/collector.html"):
     check(http(p)[0] == 200, f"{p} 能取到")
 for name in STATIC_FILES:

@@ -1,0 +1,27 @@
+.creation-bar, .creation-tools { display:flex; align-items:center; flex-wrap:wrap; gap:12px; margin:20px 0; }
+.creation-bar .spacer { flex:1; }
+.creation-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,325px),1fr)); gap:28px; margin:20px 0 36px; }
+.creation-card { display:flex; flex-direction:column; align-items:start; text-align:left; width:100%; padding:28px; gap:14px; min-height:220px; color:var(--ink); cursor:pointer; overflow-wrap:anywhere; }
+.creation-card:hover::before, .creation-card:focus-visible::before { background:var(--face-2); }
+.creation-status, .creation-hint { color:var(--ink-2); font-size:var(--t-meta); line-height:1.55; }
+.creation-title { font:700 var(--t-head)/1.32 var(--font-display); }
+.creation-action { margin-top:auto; color:var(--blue-ink); font-weight:600; }
+.creation-main { --face:var(--face-ai); padding:clamp(26px,3.2vw,48px); margin:24px 0 44px; }
+.creation-main .creation-title { font-size:clamp(26px,3vw,44px); }
+.creation-main .creation-hint { font-size:var(--t-item); }
+.creation-main .creation-status { color:var(--blue-ink); }
+.creation-main .creation-action { background:var(--ink); color:var(--paper); padding:10px 20px; border-radius:var(--r-pill); margin-top:10px; }
+#creation-content details { margin:18px 0; color:var(--ink-2); overflow-wrap:anywhere; }
+#creation-content summary { cursor:pointer; padding:8px 0; }
+#creation-content details .link, #creation-list .link { display:block; padding:14px 0; border-bottom:1px solid var(--rule-2); width:100%; text-align:left; white-space:normal; overflow-wrap:anywhere; }
+.creation-editor { margin-top:18px; max-width:960px; }
+.creation-editor label { display:grid; gap:8px; margin:16px 0; color:var(--ink-2); }
+.creation-editor select, .creation-editor .field { min-width:0; max-width:100%; }
+.creation-editor .creation-tools input { flex:1 1 180px; }
+.creation-editor details select { width:100%; margin:12px 0; }
+#creation-list { max-height:52vh; overflow:auto; }
+@media (max-width:520px) {
+  .creation-bar { gap:6px; }
+  .creation-bar .btn.sm, .creation-bar .seg button { padding:8px; font-size:var(--t-micro); }
+  .creation-bar .spacer { display:none; }
+}
