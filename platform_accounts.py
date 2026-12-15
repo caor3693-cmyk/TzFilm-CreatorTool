@@ -35,6 +35,9 @@ class PlatformAccounts:
         self._sync_lock = threading.Lock()
         self._reply_lock = threading.Lock()
 
+    def set_catalogue_callback(self, callback):
+        self._on_catalogue = callback
+
     def preferred_profile(self, platform="douyin"):
         if not self._db.ready or self._is_demo():
             return None

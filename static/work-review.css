@@ -1,0 +1,26 @@
+.work-review {
+  max-width: 840px;
+  margin: auto;
+  padding: clamp(16px, 4vw, 36px);
+  border-radius: var(--r-card);
+  background: var(--paper-2);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+.work-review :is(h2,h3,h4,details,label) { display: block; margin-top: var(--space-5); }
+.work-review p, .wr-note { color: var(--ink-2); margin: 10px 0 16px; }
+.work-review :is(button,select) {
+  padding: 10px 16px;
+  border-radius: var(--r-2);
+  max-width: 100%;
+  background: var(--paper-3);
+  color: var(--ink);
+  cursor: pointer;
+}
+.work-review select { display: block; margin: 6px 0 16px; }
+.work-review .wr-primary { background: var(--accent-fill); color: var(--accent-ink); }
+.work-review button:disabled { opacity: .6; cursor: default; }
+.work-review details { border-block: 1px solid var(--rule-2); padding-block: 16px; }
+.work-review summary { cursor: pointer; color: var(--blue-ink); }
+.work-review blockquote { padding-left: 14px; border-left: 2px solid var(--blue); margin: 8px 0; }
