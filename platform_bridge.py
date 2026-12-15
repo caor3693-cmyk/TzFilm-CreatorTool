@@ -1,6 +1,8 @@
 """OpenCLI commands used by the local platform dashboard."""
 
+import hashlib
 import json
+import secrets
 import os
 import re
 import shutil
@@ -288,6 +290,25 @@ def scheduled_time(value):
     return when
 
 
+def _topics(data):
+    words = (item.strip().lstrip("#").strip() for item in re.split(r"[,，]", data.get("topics", "")))
+    return ",".join(filter(None, words))
+
+
+def _submission_identity(data, files):
+    # Hash only what will be sent. Form-only fields and an old hidden schedule don't change the post.
+    identity = {k: data[k] for k in ("profile", "platform", "operation", "content")}
+    identity["title"] = data["title"].strip()
+    identity["files"] = [(f["kind"], f["size"]) for f in files]
+    if data["platform"] == "douyin":
+        identity["visibility"] = data["visibility"]
+        if data["operation"] == "schedule":
+            identity["schedule"] = data["schedule"]
+    elif data["platform"] == "xiaohongshu":
+        identity["topics"] = _topics(data)
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
+
+
 def submit(data, paths):
     platform, operation = data["platform"], data["operation"]
     title, content = data["title"].strip(), data["content"]
@@ -308,9 +329,9 @@ def submit(data, paths):
         args.extend(["--", content])
     else:
         args.append("--images=" + ",".join(paths))
-        topics = [item.strip().lstrip("#").strip() for item in re.split(r"[,，]", data.get("topics", ""))]
-        if any(topics):
-            args.append("--topics=" + ",".join(filter(None, topics)))
+        topics = _topics(data)
+        if topics:
+            args.append("--topics=" + topics)
         if operation == "draft":
             args.append("--draft=true")
         args.extend(["--", content])
@@ -327,6 +348,36 @@ def submit(data, paths):
     if platform == "xiaohongshu" and operation == "publish" and status == "发布成功":
         return {"message": "OpenCLI 已报告投稿成功，请在小红书创作服务平台查看审核和发布状态。"}
     raise BridgeError(502, "OpenCLI 没有返回可确认的回执。请先到平台后台核对，再决定是否重试。")
+
+
+def _submit_once(data_dir, data, paths, digest):
+    """Keep a durable pending marker before handing control to a platform."""
+    directory = Path(data_dir) / "pending-submissions"
+    directory.mkdir(exist_ok=True)
+    marker = directory / (digest + ".pending")
+    retry = data.pop("retry_of", None)
+    if marker.exists():
+        prior = marker.read_text(encoding="ascii")
+        if not prior or retry != prior:
+            return 409, {"reason": "receipt_unknown", "retry_of": prior,
+                         "message": "上次相同投稿的结果未确认。请到平台后台核对，确认未提交后再试。"}
+    elif retry is not None:
+        return 409, {"message": "投稿内容或处理状态已变化，请重新预检。"}
+    attempt = secrets.token_hex(16)
+    # Use a complete staging file even when rotating the id on an acknowledged retry.
+    staged = Path(paths[0]).parent if paths else directory
+    temp = staged / (attempt + ".tmp")
+    temp.write_text(attempt, encoding="ascii")
+    temp.replace(marker)
+    try:
+        result = submit(data, paths)
+    except BridgeError as exc:
+        if exc.status in (502, 504):
+            return exc.status, {"message": str(exc), "reason": "receipt_unknown", "retry_of": attempt}
+        marker.unlink(missing_ok=True)
+        raise
+    marker.unlink(missing_ok=True)
+    return result
 
 
 def receive_submission(data_dir, stream, connection, total, content_type):
@@ -346,6 +397,7 @@ def receive_submission(data_dir, stream, connection, total, content_type):
             return 400, {"message": "投稿内容格式不正确。"}
         data = json.loads(stream.read(header_size))
         files = submission_metadata(data)
+        digest = _submission_identity(data, files)
         if sum(file["size"] for file in files) != total - 4 - header_size:
             return 400, {"message": "素材长度不正确。"}
         with tempfile.TemporaryDirectory(prefix="opencli-upload-", dir=data_dir) as folder:
@@ -359,10 +411,11 @@ def receive_submission(data_dir, stream, connection, total, content_type):
                         if not chunk:
                             return 400, {"message": "素材传输已中断，请重新选择文件。"}
                         output.write(chunk)
+                        digest.update(chunk)
                         remaining -= len(chunk)
                 paths.append(path)
             connection.settimeout(previous_timeout)
-            return submit(data, paths)
+            return _submit_once(data_dir, data, paths, digest.hexdigest())
     except BridgeError as error:
         return error.status, error.payload()
     except ValueError:

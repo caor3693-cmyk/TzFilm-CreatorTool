@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS search_cache (key TEXT PRIMARY KEY, ts INTEGER, data 
 CREATE TABLE IF NOT EXISTS cm_cache (vid TEXT PRIMARY KEY, ts INTEGER, data TEXT);
 """
 # 老库升级：只加列，不删不改。启动时自动补上。
-ADD_COLUMNS = [("comments", "uid", "TEXT"), ("works", "source_title", "TEXT"),
+ADD_COLUMNS = [("works", "published_at", "INTEGER"), ("works", "publication_state", "TEXT"),
+               ("comments", "uid", "TEXT"), ("works", "source_title", "TEXT"),
                ("an_reports", "summary_state", "TEXT NOT NULL DEFAULT ''"), ("an_reports", "radar_input", "TEXT"),
                ("an_tasks", "summary_usage", "TEXT")]
 SEED_SNIPPETS = ["[耶]", "[爱心]", "[捂脸]", "[呲牙]", "感谢感谢", "哈哈哈"]
@@ -118,6 +119,7 @@ class Store:
                 raise
             self.close()
             self._connection = connection
+            self._generation = object()
             restrict_mode(path, 0o600)
 
     def close(self):
@@ -125,6 +127,14 @@ class Store:
             if self._connection is not None:
                 self._connection.close()
                 self._connection = None
+
+    def revision(self):
+        """One cache key per open database and write, including commits from other connections."""
+        with self._lock:
+            conn = self._connection
+            if conn is None or conn.in_transaction:
+                return None
+            return self._generation, conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0]
 
     @contextmanager
     def transaction(self):

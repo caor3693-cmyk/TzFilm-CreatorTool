@@ -291,19 +291,25 @@ export function init(c) {
     const keep = new Set(works.map((w) => w.item_id));
     Object.keys(CM.by).forEach((k) => { if (!keep.has(k)) { delete CM.by[k]; delete CM.open[k]; delete CM.polled[k]; } });
     if (todo.length) {
-      CM.busy = true;
-      for (const w of todo) {
-        try {
-          const r = await D.api('/api/comments?item=' + encodeURIComponent(w.item_id));
-          if (D.state()?.platform === 'xiaohongshu') return;
+      const request = Symbol();
+      CM.busy = request;
+      try {
+        for (const w of todo) {
+          if (CM.busy !== request) return;
+          let r;
+          try { r = await D.api('/api/comments?item=' + encodeURIComponent(w.item_id)); }
+          catch (_) { continue; }
+          if (CM.busy !== request || D.state()?.platform === 'xiaohongshu') return;
           const all = r.comments.filter((x) => !x.batchy && !x.is_me && !x.emoji_only).sort((a, b) => b.ctime - a.ctime);
           const pick = (x) => ({ cid: x.cid, item: w.item_id, nick: x.nick, text: x.text, ctime: x.ctime, q: !!x.is_q, open: !!x.is_q && !x.my_reply });
           CM.by[w.item_id] = all.slice(0, 40).map(pick);
           CM.open[w.item_id] = all.filter((x) => x.is_q && !x.my_reply).slice(0, 8).map(pick);   // 没回的提问单独留一份：先筛没回的再取前几条，不只在最近 40 条里找
           CM.polled[w.item_id] = w.polled;
-        } catch (_) { /* 这一轮没读到，下一轮再试 */ }
+        }
+        if (CM.busy !== request) return;
+      } finally {
+        if (CM.busy === request) CM.busy = false;
       }
-      CM.busy = false;
     }
     CM.list = [].concat(...Object.values(CM.by)).sort((a, b) => b.ctime - a.ctime).slice(0, 40);
     CM.qs = [].concat(...Object.values(CM.open)).sort((a, b) => b.ctime - a.ctime).slice(0, 6);
@@ -335,7 +341,7 @@ export function init(c) {
     const xhs = S.platform === 'xiaohongshu';
     if (boardSite !== (S.platform || 'douyin')) {
       boardSite = S.platform || 'douyin'; built = false; need = ''; lastFans = null; INS = null;
-      Object.assign(CM, {by:{},open:{},polled:{},list:[],qs:[],ready:false});
+      Object.assign(CM, {by:{},open:{},polled:{},list:[],qs:[],ready:false,busy:false,seen:new Set()});
     }
     const su = xhs ? null : DATA.setup;
     const want = su && !su.done ? 'setup' : S.auth_needed ? 'login' : '';
@@ -376,7 +382,7 @@ export function init(c) {
       + slab({ cls: 'w-qlist', x: 30, y: 62, z: 150, w: 360, h: 332, d: 18, r: 24, html: `${head(xhs ? '观众提问' : '最新的提问')}<span class="b-list" data-b="qlist"></span>` })
       + slab({ cls: 'w-chip', act: 1, attrs: 'data-todo="new" data-b="chipNew"', x: -62, y: 268, z: 110, w: 172, h: 60, d: 12, r: 30, html: '新评论' + '<b data-b="n"></b>' })
       + slab({ cls: 'w-chip', act: 1, attrs: 'data-todo="follow" data-b="chipFu"', x: 122, y: 268, z: 110, w: 172, h: 60, d: 12, r: 30, html: '待跟进<b data-b="fu"></b>' })
-      + slab({ cls: 'w-chip wide', act: 1, attrs: xhs ? 'data-go="radar"' : 'data-go="avatar"', x: 30, y: 342, z: 110, w: 356, h: 60, d: 12, r: 30, html: (xhs ? '赛道雷达' : 'AI 分身') + '<b data-b="avatar"></b>' });
+      + slab({ cls: 'w-chip wide', act: 1, attrs: 'data-go="avatar"', x: 30, y: 342, z: 110, w: 356, h: 60, d: 12, r: 30, html: 'AI 分身' + '<b data-b="avatar"></b>' });
     built = true;
     board.shots = SHOTS.map((x) => x[1]);
     if (TV.on) board.shots[0] = WIDE_TV;
@@ -417,10 +423,13 @@ export function init(c) {
     put(B.n, fetched ? fmtInt(N) : '—'); B.chipNew.classList.toggle('hot', N > 0);
     put(B.fu, fmtInt((S.followups || []).length));
     put(B.meta, [me.likes != null ? '获赞 ' + D.fmtWan(me.likes) : '', me.works != null ? '作品 ' + fmtInt(me.works) : ''].filter(Boolean).join('　'));
-    put(B.cmAt, xhs ? '已同步笔记' : when('comments'));
-    put(B.worksAt, xhs ? '笔记评论数' : '近 24 小时');
+    put(B.cmAt, xhs ? (S.coverage?.latest ? '评论采样 ' + agoMin(S.coverage.latest, now) : '评论尚未同步') : when('comments'));
+    put(B.worksAt, '评论变化');
     const works = D.autoWorks().slice(0, 3);
-    putHtml(B.works, works.length ? works.map((w) => { const g = w.grow; return `<span class="b-wk"><span>${esc(D.workName(w))}</span><b>${w.total == null ? '—' : fmtInt(w.total)}</b><em class="${g && g.d > 0 ? 'up' : ''}">${!g ? '—' : g.d === 0 ? '持平' : D.signed(g.d)}</em></span>`; }).join('') : '<span class="b-none">作品列表还没拉到。</span>');
+    putHtml(B.works, works.length ? works.map((w) => {
+      const g = w.grow, span = g ? (g.span < 3600 ? Math.max(1, Math.round(g.span / 60)) + '分' : Math.floor(g.span / 3600) + '时') : '';
+      const delta = !g ? '—' : (g.d === 0 ? '持平' : D.signed(g.d)) + ' / ' + span;
+      return `<span class="b-wk"><span>${esc(D.workName(w))}</span><b>${w.total == null ? '—' : fmtInt(w.total)}</b><em class="${g && g.d > 0 ? 'up' : ''}">${delta}</em></span>`; }).join('') : '<span class="b-none">作品列表还没拉到。</span>');
     /* 观众关心点：条形只改 scaleX，数据一变就平滑过去 */
     const topics = INS ? INS.topics.filter((t) => t.n > 0).slice(0, 6) : [], max = Math.max(1, ...topics.map((t) => t.n));
     put(B.topicsAt, INS ? (xhs ? '已同步 ' : '最近 7 天 ') + `${fmtInt(INS.total)} 条评论，本机按关键词粗分` : '正在统计');
@@ -431,9 +440,9 @@ export function init(c) {
       B['tl' + i].hidden = !t; if (t) B['tl' + i].dataset.topic = t.name;
       if (t) { bar.dataset.topic = t.name; bar.setAttribute('aria-label', `${t.name}，${t.n} 条评论，点开看`); const w = (t.n / max).toFixed(3); if (bar._w !== w) { bar._w = w; bar.style.setProperty('--f', w); } }
     }
-    put(B.avatar, xhs ? '搜索小红书笔记' : avatar ? avatar : '状态在「AI 分身」页');
+    put(B.avatar, xhs ? '接入暂未提供' : avatar ? avatar : '状态在「AI 分身」页');
     const off = !S.poll || !S.poll.last_any;
-    put(B.live, off ? '还没同步到数据' : `LIVE　最近一次同步 ${agoMin(S.poll.last_any, now)}`);
+    put(B.live, off ? '还没同步到数据' : (xhs ? '笔记目录 ' : 'LIVE　最近一次同步 ') + agoMin(S.poll.last_any, now));
     B.live.parentNode.classList.remove('off');
     drawStream();
   }

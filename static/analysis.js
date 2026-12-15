@@ -26,16 +26,54 @@ const AN = (() => {
   /* ---------- 一次分析的四步：估算 → 确认 → 运行 → 出报告。每一步都看得见自己走到哪了 ---------- */
   const FLOW = ['估算', '确认', '运行', '出报告'];
   const flowHtml = (at) => `<ol class="flow" aria-label="一次分析的四步">${FLOW.map((n, i) => `<li class="${i < at ? 'done' : i === at ? 'on' : ''}"${i === at ? ' aria-current="step"' : ''}><i>${i < at ? '✓' : i + 1}</i><span>${n}</span></li>`).join('')}</ol>`;
-  async function launch(kind, params) {
+  async function reviewRadar(params, prior) {
+    const xhs = platformViews.xhsActive();
+    if (xhs) params.platform = 'xiaohongshu';
+    const noun = xhs ? '笔记' : '视频';
+    showModal('<h3>人工筛选样本</h3><div id="radar-review" role="status">正在读取候选作品…</div><div class="modal-actions"><button class="btn ghost" data-close>取消</button></div>', {wide:true});
+    const marker = $('#radar-review');
+    let items;
+    try {
+      items = prior || (await api('/api/an/radar/candidates', {params})).items;
+    } catch (err) { if (marker.isConnected) marker.textContent = err.message; return; }
+    if (!marker.isConnected || $('#modal').hidden || xhs !== platformViews.xhsActive()) return;
+    if (!items.length) { marker.textContent = '当前条件没有候选作品。关闭后可调整关键词或时间。'; return; }
+    const selected = new Set(params.selected || items.map(v => v.id));
+    showModal('<h3>人工筛选样本</h3><p class="note">可打开原作核对。只有勾选的'+noun+'会进入报告。</p>' +
+      '<label>筛选候选列表<input class="field" id="radar-find" type="search" placeholder="输入标题或作者"></label>' +
+      '<div class="toolbar"><button class="btn ghost sm" data-pick-visible>选中可见项</button><button class="btn ghost sm" data-clear-visible>取消可见项</button><span id="radar-count" role="status"></span></div>' +
+      '<div id="radar-options" class="radar-options"></div><div class="modal-actions"><button class="btn ghost" data-close>取消</button><button class="btn primary" id="radar-use">按所选样本估算</button></div>', {wide:true});
+    const list = $('#radar-options'), find = $('#radar-find'), use = $('#radar-use');
+    const visible = () => items.filter(v => (v.title+' '+v.author).toLowerCase().includes(find.value.trim().toLowerCase()));
+    const update = () => { $('#radar-count').textContent = '已选 '+selected.size+' / '+items.length; use.disabled = !selected.size; };
+    function draw() {
+      list.innerHTML = visible().map(v => {
+        const link = safeUrl(v.link);
+        return '<div class="radar-option"><label><input type="checkbox" value="'+esc(v.id)+'" '+(selected.has(v.id)?'checked':'')+'><span><b>'+esc(v.title||'未命名作品')+'</b><small>'+esc(v.author||'作者未知')+' · '+fmtInt(v.likes)+' 赞</small></span></label>' +
+          (link?'<a class="link" target="_blank" rel="noopener noreferrer" href="'+esc(link)+'">看原作</a>':'')+'</div>';
+      }).join('') || '<p class="note">没有符合条件的候选作品。</p>';
+      update();
+    }
+    list.onchange = e => { const el=e.target; if(el.checked) selected.add(el.value); else selected.delete(el.value); update(); };
+    find.oninput = draw;
+    $('[data-pick-visible]').onclick = () => { visible().forEach(v=>selected.add(v.id)); draw(); };
+    $('[data-clear-visible]').onclick = () => { visible().forEach(v=>selected.delete(v.id)); draw(); };
+    use.onclick = () => launch('radar', {...params, selected:items.filter(v=>selected.has(v.id)).map(v=>v.id)}, items);
+    draw();
+  }
+  async function launch(kind, params, candidates) {
     if (platformViews.xhsActive()) params.platform = 'xiaohongshu';
     const siteName = params.platform === 'xiaohongshu' ? '小红书' : '抖音';
     const name = params.resume_id ? '用原样本补汇总' : esc(kindName(kind));
     showModal(`${flowHtml(0)}<h3>${name}：正在估算这次要用多少</h3>${skel(3)}<div class="modal-actions"><button type="button" class="btn ghost" data-close>先不跑</button></div>`);
+    const pending = $('#modal-body').firstElementChild;
     let r;
     try { r = await api('/api/an/estimate', { kind, params }); } catch (e) {
       showModal(`${flowHtml(0)}<h3>现在估不了</h3><p class="note">${esc(e.message)}</p><div class="modal-actions"><button type="button" class="btn primary" data-close>知道了</button></div>`);
       return;
     }
+    if (!pending.isConnected || $('#modal').hidden) return;
+    const manual = kind === 'radar' && !params.resume_id && !r.demo;
     const e = r.estimate;
     const cost = !e.has_ai ? '不用 AI' : e.cost == null ? fmtInt(e.tokens) + ' tokens' : money(e.cost);
     showModal(`${flowHtml(1)}<h3>${name}：这次大概要用多少</h3>
@@ -47,11 +85,15 @@ const AN = (() => {
       <ul class="est-notes">${(e.cli ? e.notes : ['这次分析使用本机已同步的数据。'].concat(e.notes.filter((n) => !/账号发起|搜索记录|拉一页评论|拉.*评论/.test(n)))).map((n) => `<li>${esc(n)}</li>`).join('')}</ul>
       ${e.has_ai ? `<p class="note">模型：${esc((e.models || []).join('、'))}。会发给 DeepSeek 的：这次用到的视频标题、作者名、文字稿、评论正文、点赞数和关键词，以及设置里的「我的定位」「需小心的品牌」${kind === 'mine' ? '；跑「我的观众」还会发你给作品起的名字和你最近 20 条回复' : ''}。不发评论者的昵称、头像和 ID。</p>`
         : params.local_only ? '<p class="note">本次在电脑上生成统计报告。</p>' : '<p class="note">没填 DeepSeek 的 key：这次只有本机统计，没有 AI 归纳和选题建议。想要的话先点「先不跑」，到设置里填好再来。</p>'}
-      <div class="modal-actions"><button type="button" class="btn ghost" data-close>先不跑</button><button type="button" class="btn primary" id="an-go">开始分析</button></div>`);
+      <div class="modal-actions"><button type="button" class="btn ghost" data-close>先不跑</button>${manual ? '<button type="button" class="btn ghost" id="an-review">人工筛选样本</button>' : ''}<button type="button" class="btn primary" id="an-go">${params.selected ? '分析所选 '+params.selected.length+' 个样本' : '开始分析'}</button></div>`);
+    if (manual) $('#an-review').onclick = () => reviewRadar(r.params,candidates);
     $('#an-go').onclick = async (ev) => {
       ev.target.disabled = true;
       ev.target.textContent = '正在开始…';
       try {
+        if ((r.params.platform === 'xiaohongshu') !== platformViews.xhsActive()) {
+          closeModal(); toast('平台已切换，请重新估算。'); return;
+        }
         const started = await api('/api/an/start', { kind, params: r.params, confirmed: true });
         if (!ST.live.some((task) => task.id === started.task.id)) ST.live.push(started.task);
         closeModal();
@@ -88,7 +130,11 @@ const AN = (() => {
     if (pages.includes(TAB)) TAB === 'brief' ? renderBrief() : renderKind(TAB, true);
     if (r.live.length) ST.timer = setTimeout(track, 1500);
   }
-  const sameScope = (t, kind) => t.kind === kind && (t.params?.platform === 'xiaohongshu') === platformViews.xhsActive();
+  const sameScope = (t, kind) => {
+    const xhs = platformViews.xhsActive();
+    if (t.kind !== kind || (t.params?.platform === 'xiaohongshu') !== xhs) return false;
+    return !xhs || t.params.profile === platformViews.boardData()?.profile;
+  };
   function taskHtml(kind) {
     const t = ST.live.find((x) => sameScope(x, kind));
     if (t) {
@@ -161,7 +207,8 @@ const AN = (() => {
   }[kind]) : KIND[kind].lede;
   function formHtml(kind) {
     const mode = platformViews.xhsActive() && kind !== 'mine' ? '<label>分析方式<select name="xhs-mode"><option value="local">样本统计</option><option value="deepseek">统计 + AI 归纳</option></select></label>' : '';
-    const go = mode + '<button class="btn primary" type="submit">估算并开始</button>';
+    const choose = kind === 'radar' && !(typeof S !== 'undefined' && S?.demo) ? '<button class="btn ghost" type="submit" value="manual">人工筛选样本</button>' : '';
+    const go = mode + choose + '<button class="btn primary" type="submit">估算并开始</button>';
     if (kind === 'radar') {
       return `<label class="grow">赛道关键词（可以填几个，用空格或逗号隔开）<input type="text" class="field" name="keywords" maxlength="100" placeholder="比如：AI　或者　AI 工具, AI 副业" autocomplete="off" required></label>
         <label>时间<select name="days"><option value="7">近 7 天</option><option value="1">近 1 天</option></select></label>
@@ -350,7 +397,7 @@ const AN = (() => {
     const data = window.DY.state();
     const q = window.DY.sumAuto('unanswered'), n = window.DY.sumAuto('new'), f = data?.followups.length || 0;
     const has = b.reports.filter((r) => r.report);
-    const hello = xhs ? ('已同步 <em>' + fmtInt(data?.works.length || 0) + '</em> 篇笔记') : q ? `有 <em>${fmtInt(q)}</em> 个提问等你回` : '评论区的提问都回完了';
+    const hello = xhs ? ('目录 <em>' + fmtInt(data?.works.length || 0) + '</em> 篇笔记') : q ? `有 <em>${fmtInt(q)}</em> 个提问等你回` : '评论区的提问都回完了';
     const tail = has.length ? `，手上有 ${has.length} 份分析报告可以看。` : '。还没有分析报告，先跑一次赛道雷达看看。';
     const su = xhs ? null : ST.setup, left = su && !su.done ? ['cli', 'login'].filter((k) => !su.steps[k]).length : 0;
     const cards = b.reports.map((r) => {
@@ -379,7 +426,7 @@ const AN = (() => {
       <section class="points" id="brief-points" aria-labelledby="points-h">
         <header class="points-head"><h2 id="points-h">今日要点</h2>
           <p class="note">${b.ai_ready ? '四种分析各自最近的一份报告。每次开跑前都会先告诉你要花多少。' : '还没填 DeepSeek 的 key：分析只有本机统计，没有 AI 归纳和选题建议。<button type="button" class="link" data-act="settings">去设置里填</button>'}</p></header>
-        ${xhs ? '' : start}<div class="brief-grid">${cards}</div>
+        ${start}<div class="brief-grid">${cards}</div>
       </section>`);
     emit('dy:brief', { brief: b, q, n, f, reports: has.length, setup: su || null });
   }
@@ -543,7 +590,8 @@ const AN = (() => {
     if (platformViews.xhsActive()) {
       params.platform = 'xiaohongshu'; params.local_only = form.elements['xhs-mode'].value === 'local';
     }
-    launch(form.dataset.kind, params);
+    if (e.submitter?.value === 'manual') reviewRadar(params);
+    else launch(form.dataset.kind, params);
   });
   $('main').addEventListener('click', async (e) => {
     const t = e.target;
@@ -567,9 +615,6 @@ const AN = (() => {
     if (go) {
       if (go.dataset.reportId) ST.rid[go.dataset.go] = Number(go.dataset.reportId);
       switchTab(go.dataset.go); return;
-    }
-    if (todo && platformViews.xhsActive()) {
-      platformViews.gotoXhsFilter(todo.dataset.todo); return;
     }
     if (todo) {
       const k = todo.dataset.todo;
@@ -622,8 +667,7 @@ const AN = (() => {
       const item = rep.blocks.find((b) => b.t === 'faq').items[Number(faq.dataset.faq)];
       if (a === 'copy-draft') { try { await navigator.clipboard.writeText(item.draft); toast('草稿已复制'); } catch (_) { toast('复制失败，手动选中复制吧', 'bad'); } }
       if (a === 'use-draft') {
-        if (rep.params?.platform === 'xiaohongshu') platformViews.gotoXhsComment(item.item_id, item.cid, item.draft);
-        else { PREFILL = item.draft; gotoComment(item.item_id, item.cid, true); }
+        PREFILL = item.draft; gotoComment(item.item_id, item.cid, true);
         toast('草稿已带进回复框，请核对后再发。');
       }
     }

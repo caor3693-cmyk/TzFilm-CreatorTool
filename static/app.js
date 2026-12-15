@@ -53,6 +53,7 @@ async function apiSend(path, body, renew = true) {
     const e = new Error(data.message || '请求失败（' + r.status + '）');
     e.status = r.status;
     e.reason = data.reason;
+    e.retryOf = data.retry_of;
     throw e;
   }
   return data;
@@ -96,6 +97,7 @@ function ago(ts) {
   return Math.floor(s / 86400) + ' 天前';
 }
 function fmtSpan(sec) {
+  if (sec < 60) return Math.max(1, Math.round(sec)) + ' 秒';
   if (sec < 90) return '1 分钟';
   if (sec < 3600) return Math.round(sec / 60) + ' 分钟';
   if (sec < 86400) { const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60); return h + ' 小时' + (m && h < 10 ? ' ' + m + ' 分' : ''); }
@@ -261,14 +263,29 @@ const PURPOSE = { radar: '看一个赛道最近都在讲什么，哪里挤、哪
   platforms: '在同一个看板读取三平台数据、保存草稿和投稿' };
 let BACK = null;         // 从别的页面带着任务过来（比如报告里点「拿去回复」）：记下来处，办完能一步回去
 
-const workById = (id) => (S ? S.works.find((w) => w.item_id === id) : null);
+const currentBoard = () => platformViews.xhsActive() ? platformViews.boardData() : S;
+const currentWorks = () => currentBoard()?.works || [];
+const workById = id => currentWorks().find(w => w.item_id === id);
+const scopedQuery = () => platformViews.xhsActive() ? '&platform=xiaohongshu' : '';
+async function refreshWork(item) {
+  try {
+    const result = await commentWrite('refresh', {what:'item', item});
+    toast(result.started === false ? result.message : '已开始拉取这条作品的评论');
+    loadState();
+  } catch (error) { toast(error.message, 'bad'); }
+}
+function commentWrite(action, body) {
+  if (!platformViews.xhsActive()) return api('/api/' + action, body);
+  return platformViews.writeComment(action,body);
+}
 const workName = (w) => (w && (w.label || w.source_title)) || (w ? '未命名 ' + fmtDay(w.published) : '');
-const autoWorks = () => (S ? S.works.filter((w) => w.auto) : []);
+const autoWorks = () => currentWorks().filter(w => w.auto && !w.scheduled);
 const sumAuto = (k) => autoWorks().reduce((a, w) => a + (w[k] || 0), 0);
 
 async function loadState() {
   try {
     S = await api('/api/state');
+    if (platformViews.xhsActive() && ['overview','comments','brief'].includes(TAB)) await platformViews.reloadBoard();
     OFFLINE = false;
     STALE = false;
   } catch (e) {
@@ -277,12 +294,13 @@ async function loadState() {
     renderLive();
     return;
   }
+  if (!platformViews.xhsActive() && TAB === 'comments') chooseCommentWork();
   renderHeader();
   if (TAB === 'overview') renderOverview();
   renderWorksNav();
   emit('dy:state');
   const w = workById(ITEM);
-  if (TAB === 'comments' && !platformViews.xhsActive() && w && w.polled && w.polled !== CPOLLED) loadComments(false);
+  if (TAB === 'comments' && w && w.polled && w.polled !== CPOLLED) loadComments(false);
   if (!platformViews.xhsActive()) notifyNew();
 }
 
@@ -304,7 +322,7 @@ function renderLive() {
     const ts = platformViews.boardData()?.poll.last_any, error = platformViews.boardError();
     el.className = error ? 'live warn' : 'live';
     tag.textContent = error ? '提醒' : ts ? 'LIVE' : '等待';
-    txt.textContent = error || (ts ? ago(ts) + '同步' : '正在读取小红书');
+    txt.textContent = error || (ts ? '目录 ' + ago(ts) + '同步' : '正在读取小红书');
     return;
   }
   if (S.auth_needed) { el.className = 'live warn'; tag.textContent = '暂停'; txt.textContent = '要重新扫码登录'; return; }
@@ -368,7 +386,7 @@ function renderPageSub() {
     sub = PURPOSE[TAB];
   }
   $('#page-sub').textContent = platformViews.xhsActive() && !['platforms','overview','brief'].includes(TAB)
-    ? '小红书 · ' + ({mine:'根据笔记下的评论和互动分析观众',comments:'笔记评论与楼中楼',research:'搜索笔记并收藏到选题库',bench:'对照笔记正文和评论',avatar:'平台能力'}[TAB] || sub)
+    ? '小红书 · ' + ({mine:'根据笔记下的评论和互动分析观众',research:'搜索笔记并收藏到选题库',bench:'对照笔记正文和评论',avatar:'平台能力'}[TAB] || sub)
     : sub && !['brief', 'overview', 'platforms'].includes(TAB) ? '抖音 · ' + sub : sub;
 }
 
@@ -380,14 +398,9 @@ function deltaChip(label, n, title) {
 }
 
 function renderOverview() {
-  if (platformViews.xhsActive()) {
-    const f = platformViews.boardData()?.followers;
-    setNum($('#kpi-followers'), f?.current);
-    $('#kpi-followers-sub').textContent = f?.today != null ? '今天 ' + signed(f.today) : '变化数据积累中';
-    if (f) renderFollowerChart();
-    return;
-  }
-  const f = S.followers, me = S.me || {};
+  const board = currentBoard();
+  if (!board) return;
+  const xhs = platformViews.xhsActive(), f = board.followers, me = board.me || {};
   setNum($('#kpi-followers'), f.current ?? me.followers);
   const chips = [];
   if (f.today != null) chips.push(deltaChip('今天', f.today, '从今天 0 点（或今天第一次记录）算起'));
@@ -399,12 +412,12 @@ function renderOverview() {
   setHTML($('#kpi-followers-sub'), chips.join(''));
 
   setNum($('#kpi-likes'), me.likes, fmtWan);
-  $('#kpi-likes-sub').textContent = me.works != null ? `作品 ${fmtInt(me.works)} 关注 ${fmtInt(me.following)}` : '';
+  $('#kpi-likes-sub').textContent = xhs ? '笔记 '+me.works+' 篇' : me.works != null ? `作品 ${fmtInt(me.works)} 关注 ${fmtInt(me.following)}` : '';
   const nNew = sumAuto('new'), nQ = sumAuto('unanswered'), nNewQ = sumAuto('new_q');
   const commentsReady = autoWorks().some((work) => work.polled);
   setNum($('#kpi-new'), commentsReady ? nNew : null);
   $('#kpi-new').classList.toggle('hot', nNew > 0);
-  $('#kpi-new-sub').textContent = `最近 ${S.recent_n} 条作品，自上次查看`;
+  $('#kpi-new-sub').textContent = xhs ? '已同步笔记，自上次查看' : `最近 ${S.recent_n} 条作品，自上次查看`;
   setNum($('#kpi-q'), commentsReady ? nQ : null);
   $('#kpi-q-sub').textContent = nNewQ ? `其中 ${nNewQ} 个是新来的 已去掉疑似批量` : '已去掉疑似批量评论';
 
@@ -607,11 +620,14 @@ $$('.stat-link').forEach((k) => k.addEventListener('click', () => {
 const OTHER = '__other__';
 async function loadInsights(force) {
   if (!S) return;
-  const key = INS_DAYS + '|' + S.insight_rev;
+  const board = currentBoard(); if (!board) return;
+  const key = scopedQuery() + INS_DAYS + '|' + (board.insight_rev || [board.poll.last_any,board.stored,board.sync?.finished].join('/'));
   if (!force && key === INS_KEY) return;
   INS_KEY = key;
   try {
-    INS = await api('/api/insights?days=' + INS_DAYS);
+    const result = await api('/api/insights?days=' + INS_DAYS + scopedQuery());
+    if (key !== INS_KEY) return;
+    INS = result;
     renderInsights();
   } catch (e) {
     INS_KEY = '';
@@ -678,10 +694,12 @@ async function openTopic(name) {
   const isOther = name === OTHER, title = isOther ? '其他（没归进主题）' : name;
   showDrawer(`<h3>${esc(title)}</h3><p class="note">正在整理…</p>`);
   let r;
-  try { r = await api(`/api/insights?days=${INS_DAYS}&topic=${encodeURIComponent(name)}`); } catch (e) {
+  const scope = scopedQuery();
+  try { r = await api(`/api/insights?days=${INS_DAYS}&topic=${encodeURIComponent(name)}${scope}`); } catch (e) {
     showDrawer(`<h3>${esc(title)}</h3><p class="note">${esc(e.message)}</p>`);
     return;
   }
+  if (scope !== scopedQuery()) return;
   const t = isOther ? null : r.topics.find((x) => x.name === name);
   const list = isOther ? (r.other_comments || []) : ((t && t.comments) || []);
   DRAWER = { name, title, list, words: t ? t.words : [], work: '', t, r };
@@ -705,7 +723,7 @@ function renderTopicDrawer() {
     return `<div class="dc" data-cid="${esc(c.cid)}" data-item="${esc(c.item_id)}">
       ${av ? `<img class="av" src="${esc(av)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : '<div class="av"></div>'}
       <div>
-        <div class="cmt-meta"><span class="nick">${esc(nk(c.nick))}</span><span class="dim">${fmtTime(c.ctime)}</span>${c.digg ? `<span class="dim num">♥ ${fmtInt(c.digg)}</span>` : ''}${tags}</div>
+        <div class="cmt-meta"><span class="nick">${esc(nk(c.nick))}</span><span class="dim">${esc(c.date_label || fmtTime(c.ctime))}</span>${c.digg ? `<span class="dim num">♥ ${fmtInt(c.digg)}</span>` : ''}${tags}</div>
         <div class="cmt-text">${hilite(tx(c.text), d.words)}</div>
         ${c.my_reply ? `<div class="myreply"><span class="tag ok">✓ 你回过</span>${emo(esc(tx(c.my_reply)))}</div>` : ''}
         <div class="cmt-actions"><span class="dim">${esc(c.label || '未命名作品')}</span><button type="button" class="link" data-act="go">${c.my_reply ? '去看这条' : '去回复'}</button><button type="button" class="link" data-act="follow">${c.followup ? '★ 已跟进' : '☆ 跟进'}</button></div>
@@ -733,7 +751,7 @@ $('#drawer-body').addEventListener('click', async (e) => {
   if (b.dataset.act === 'go') { closeDrawer(); gotoComment(c.item_id, c.cid, !c.my_reply); }
   if (b.dataset.act === 'follow') {
     try {
-      await api('/api/followup', c.followup ? { cid: c.cid, remove: true } : { cid: c.cid, item: c.item_id });
+      await commentWrite('followup', c.followup ? { cid: c.cid, item:c.item_id, remove: true } : { cid: c.cid, item: c.item_id });
       c.followup = !c.followup;
       b.textContent = c.followup ? '★ 已跟进' : '☆ 跟进';
       loadState();
@@ -782,32 +800,33 @@ async function editTopics() {
 
 /* ---------- 作品表 / 待跟进 / 已发回复 / 系统状态 ---------- */
 function renderWorksTable() {
+  const works = currentWorks();
   const el = $('#works-table');
-  if (!S.works.length) { setHTML(el, S.auth_needed ? emptyBox('要先登录才有作品', '登录信息由抖音 CLI 存在你电脑上。', [['扫码登录', 'login']], false) : skel(4)); return; }
-  const head = `<div class="wrow whead"><div>作品</div><div class="wnum">评论</div><div class="wnum">近 24 小时</div><div class="wnum">新评论</div><div class="wnum">待回复提问</div><div class="wspark" style="justify-content:flex-end">评论数变化</div><div></div></div>`;
+  if (!works.length) { setHTML(el, !platformViews.xhsActive() && S.auth_needed ? emptyBox('要先登录才有作品', '登录信息由抖音 CLI 存在你电脑上。', [['扫码登录', 'login']], false) : skel(4)); return; }
+  const head = `<div class="wrow whead"><div>作品</div><div class="wnum">评论</div><div class="wnum">评论增量</div><div class="wnum">新评论</div><div class="wnum">待回复提问</div><div class="wspark" style="justify-content:flex-end">评论数变化</div><div></div></div>`;
   /* 默认只列自动刷新的那几条和手动拉过评论的；更早的收起来，免得一长串空行 */
-  const main = S.works.filter((w) => w.auto || w.polled), rest = S.works.length - main.length;
-  const list = WORKS_ALL ? S.works : main;
+  const main = works.filter((w) => w.auto || w.polled || w.scheduled), rest = works.length - main.length;
+  const list = WORKS_ALL ? works : main;
   const more = rest ? `<div class="wmore"><span>${WORKS_ALL ? '上面带「评论不自动刷新」的是更早的作品，要看就点「拉取评论」。' : '还有 ' + rest + ' 条更早的作品没列出来（评论不自动刷新）。'}</span><button type="button" class="link" data-act="more">${WORKS_ALL ? '收起' : '展开看看'}</button></div>` : '';
   setHTML(el, head + list.map((w) => {
     const st = w.status && (w.status.state === 'queued' || w.status.state === 'running');
     const g = w.grow;
-    const short = g && g.span < 23 * 3600;   // 还没记满一天：老实写清楚是多长时间里的变化
-    const grow = !g ? '<div class="big muted">—</div>'
-      : `<div class="big ${g.d ? '' : 'muted'}" title="${short ? '看板开始记这条以来（' + fmtSpan(g.span) + '）的变化，还没满 24 小时' : '最近 24 小时'}">${g.d === 0 ? '0' : signed(g.d)}</div>${short ? `<div class="sub">${fmtSpan(g.span)}内</div>` : ''}`;
+    const interval = g && (g.span === 86400 ? '24 小时' : fmtSpan(g.span));
+    const grow = !g ? '<div class="big muted" title="缺少可比采样">—</div>'
+      : `<div class="big ${g.d ? '' : 'muted'}" title="两次采样相隔 ${interval}">${g.d === 0 ? '0' : signed(g.d)}</div><div class="sub">${interval}内</div>`;
     const stats = w.metrics;
     const metrics = stats ? `<div class="li-meta">播放 ${fmtInt(stats.play_count)} · 点赞 ${fmtInt(stats.digg_count)} · 收藏 ${fmtInt(stats.collect_count)} · 分享 ${fmtInt(stats.share_count)}</div>` : '';
     return `<div class="wrow" data-item="${w.item_id}">
       <div class="wtitle">
-        <button type="button" class="label-edit ${w.label ? '' : 'unnamed'}" data-act="label" title="点一下改名">${esc(workName(w))}</button>${metrics}
-        <div class="dim">发布约 ${fmtDay(w.published)}${w.auto ? (w.today ? ' 今天 ' + w.today + ' 条评论' : '') : ' 评论不自动刷新'}</div>
+        <button type="button" class="label-edit ${w.label ? '' : 'unnamed'}" data-act="label" title="点一下改名">${esc(workName(w))}</button>${metrics}${platformViews.xhsActive() && safeUrl(w.url) ? '<a class="link" target="_blank" rel="noopener noreferrer" href="'+esc(w.url)+'">查看笔记数据</a>' : ''}
+        <div class="dim">${w.scheduled ? "定时发布" : "发布约"} ${fmtTime(w.published)}${w.auto ? (w.today ? ' 今天 ' + w.today + ' 条评论' : '') : ' 评论不自动刷新'}</div>
       </div>
-      <div class="wnum"><div class="big ${w.total == null ? 'muted' : ''}">${w.total == null ? '—' : fmtInt(w.total)}</div><div class="lbl">评论</div></div>
-      <div class="wnum">${grow}<div class="lbl">近 24 小时</div></div>
+      <div class="wnum"><div class="big ${w.total == null ? 'muted' : ''}">${w.pending_zero ? '待核对' : w.total == null ? '—' : fmtInt(w.total)}</div><div class="lbl">评论</div></div>
+      <div class="wnum">${grow}<div class="lbl">评论增量</div></div>
       <div class="wnum"><div class="big ${w.new ? 'hot' : 'muted'}">${w.polled ? fmtInt(w.new) : '—'}</div><div class="lbl">新评论</div></div>
       <div class="wnum"><div class="big ${w.unanswered ? '' : 'muted'}">${w.polled ? fmtInt(w.unanswered) : '—'}</div><div class="lbl">待回复提问</div></div>
       <div class="wspark" title="评论数变化">${spark(w.totals)}</div>
-      <div class="wact"><button type="button" class="btn ghost sm" data-act="open" ${st ? 'disabled' : ''}>${st ? '拉取中…' : (w.polled ? '去看评论' : '拉取评论')}</button></div>
+      <div class="wact"><button type="button" class="btn ghost sm" data-act="open" ${st || w.scheduled ? 'disabled' : ''}>${w.scheduled ? '未发布' : st ? '拉取中…' : (w.polled ? '去看评论' : '拉取评论')}</button></div>
     </div>`;
   }).join('') + more);
 }
@@ -826,9 +845,7 @@ $('#works-table').addEventListener('click', async (e) => {
   if (btn.dataset.act === 'open') {
     const w = workById(id);
     if (!w.polled) {
-      await api('/api/refresh', { what: 'item', item: id });
-      toast('已开始拉这条的评论，大约半分钟');
-      loadState();
+      await refreshWork(id);
       return;
     }
     resetFilters();
@@ -846,18 +863,19 @@ function editLabel(id) {
   const inp = $('#label-input');
   inp.focus();
   inp.select();
-  const save = async () => { await api('/api/label', { item: id, label: inp.value }); closeModal(); loadState(); };
+  const save = async () => { await commentWrite('label', { item: id, label: inp.value }); closeModal(); loadState(); };
   $('#label-save').onclick = save;
   inp.onkeydown = (e) => { if (e.key === 'Enter') save(); };
 }
 
 function renderFollowups() {
   const el = $('#followups');
-  if (!S.followups.length) { setHTML(el, '<div class="empty">没有待跟进的评论。<br>想晚点再回的，在评论里点「☆ 跟进」。</div>'); return; }
-  setHTML(el, S.followups.map((f) => `<div class="li" data-cid="${f.cid}" data-item="${esc(f.item_id)}">
+  const list = currentBoard()?.followups || [];
+  if (!list.length) { setHTML(el, '<div class="empty">没有待跟进的评论。<br>想晚点再回的，在评论里点「☆ 跟进」。</div>'); return; }
+  setHTML(el, list.map((f) => `<div class="li" data-cid="${f.cid}" data-item="${esc(f.item_id || f.item)}">
       <div class="li-main">
         <div class="li-text">${emo(esc(tx(f.text) || '（评论已不在本地记录里）'))}</div>
-        <div class="li-meta">${esc(nk(f.nick))}，${esc(f.label || '')}，加于 ${fmtTime(f.ts)}</div>
+        <div class="li-meta">${esc(nk(f.nick))}，${esc(f.label || workName(workById(f.item)) || '')}${f.ts ? '，加于 '+fmtTime(f.ts) : ''}</div>
       </div>
       <div class="li-actions"><button type="button" class="link" data-act="go">去回复</button><button type="button" class="link quiet" data-act="done">完成</button></div>
     </div>`).join(''));
@@ -866,7 +884,7 @@ $('#followups').addEventListener('click', async (e) => {
   const b = e.target.closest('[data-act]');
   const li = e.target.closest('.li');
   if (!b || !li) return;
-  if (b.dataset.act === 'done') { await api('/api/followup', { cid: li.dataset.cid, done: true }); loadState(); }
+  if (b.dataset.act === 'done') { await commentWrite('followup', { cid: li.dataset.cid, item:li.dataset.item, done: true }); loadState(); }
   if (b.dataset.act === 'go') gotoComment(li.dataset.item, li.dataset.cid, true);
 });
 
@@ -878,8 +896,9 @@ const SENT_TAG = {
 };
 function renderSent() {
   const el = $('#sent-list');
-  if (!S.sent.length) { setHTML(el, '<div class="empty">看板里还没发过回复</div>'); return; }
-  setHTML(el, S.sent.map((s) => `<div class="li"><div class="li-main">
+  const list = currentBoard()?.sent || [];
+  if (!list.length) { setHTML(el, '<div class="empty">看板里还没发过回复</div>'); return; }
+  setHTML(el, list.map((s) => `<div class="li"><div class="li-main">
       <div class="li-text">${emo(esc(tx(s.text)))}</div>
       <div class="li-meta">回 ${esc(nk(s.nick))}「${emo(esc(tx((s.parent || '').slice(0, 30))))}」，${esc(s.label || '')}，${fmtTime(s.ts)}</div>
       ${s.status === 'failed' || s.status === 'unknown' ? `<div class="li-meta">${esc(s.detail || '')}</div>` : ''}
@@ -887,7 +906,19 @@ function renderSent() {
 }
 
 function renderSys() {
-  const sys = S.sys || {}, t = S.poll.tasks;
+  const board = currentBoard(), xhs = platformViews.xhsActive();
+  const sys = S.sys || {}, t = board.poll.tasks;
+  if (xhs) {
+    const sync = board.sync || {};
+    const errors = [sync.error,...Object.values(sync.errors || {})].filter(Boolean);
+    $('#sys-note').textContent = board.running ? '正在同步评论' : '';
+    setHTML($('#sys-tiles'), [['笔记目录',board.works.length+' 篇'],['小红书数据接入','OpenCLI'],['评论已同步',board.coverage.sampled+' / '+board.coverage.published+' 篇']].map(([k,v])=>'<div class="sys-tile"><div class="k">'+k+'</div><div class="v">'+v+'</div></div>').join(''));
+    setHTML($('#poll-list'), '<div class="poll"><i class="pd"></i><span class="pn">笔记目录与粉丝</span><span class="pm">每 5 分钟 · '+ago(t.followers.last)+'</span></div>');
+    $('#sys-errs').hidden = !errors.length;
+    $('#sys-errs-n').textContent = String(errors.length);
+    setHTML($('#sys-errs-list'),errors.map(err=>'<div class="li">'+esc(err)+'</div>').join(''));
+    return;
+  }
   const top = (sys.calls || []).slice(0, 2).map((c) => `${cmdName(c.cmd)} ${fmtInt(c.n)} 次`).join('、');
   $('#sys-note').textContent = top ? '今天调得最多：' + top : '';
   setHTML($('#sys-tiles'), `
@@ -919,7 +950,6 @@ function resetFilters() {
   $('#c-today').checked = false;
 }
 function gotoComment(item, cid, reply) {
-  platformViews.useDouyinComments();
   if (TAB !== 'comments') BACK = { tab: TAB, y: window.scrollY };
   resetFilters();
   ITEM = item;
@@ -949,16 +979,27 @@ function renderCtx(n) {
   const say = !parts.length ? '办完可以直接回去' : more || next ? `这条作品有 ${fmtInt(n)} 个提问没回${more}` : '现在' + esc(parts.join('、')) + '，共 ' + fmtInt(n) + ' 条';
   el.innerHTML = `<span>${say}</span><span class="spacer"></span>${next}${parts.length ? '<button type="button" class="link" data-ctx="clear">看全部评论</button>' : ''}${back}`;
 }
+function chooseCommentWork() {
+  const works = currentWorks().filter(w => !w.scheduled);
+  if (!works.some(w => w.item_id === ITEM)) {
+    ITEM = (platformViews.xhsActive() ? works.find(w => w.stored) : null)?.item_id || (autoWorks()[0] || works[0])?.item_id || null;
+  }
+}
 function renderWorksNav() {
+  const works = currentWorks();
   if (!S) return;
-  if (!S.works.length) {   // 一条作品都还没有：评论区不能空着，说清楚为什么、下一步点哪
-    setHTML($('#c-list'), S.auth_needed ? emptyBox('登录以后才有评论', '登录信息由抖音 CLI 存在你电脑上。', [['扫码登录', 'login']])
+  if (works.length && works.every(w => w.scheduled)) {
+    setHTML($('#c-list'), emptyBox('作品尚未发布', '作品公开后，这里会显示评论。'));
+    $('#keys-hint').hidden = true;
+    $('#c-head').textContent = '';
+  } else if (!works.length) {
+    setHTML($('#c-list'), !platformViews.xhsActive() && S.auth_needed ? emptyBox('登录以后才有评论', '登录信息由抖音 CLI 存在你电脑上。', [['扫码登录', 'login']])
       : emptyBox('还没拉到作品', '看板开着就会自己去拉，第一遍大约一两分钟。等不及可以点一下。', [['立即刷新', 'refresh-all']]));
     $('#keys-hint').hidden = true;
     $('#c-head').textContent = '';
   }
-  setHTML($('#works-nav'), '<div class="nav-title">作品</div>' + S.works.map((w) => `
-    <button type="button" class="wnav ${w.item_id === ITEM ? 'on' : ''} ${w.polled ? '' : 'off'}" data-item="${w.item_id}">
+  setHTML($('#works-nav'), '<div class="nav-title">作品</div>' + works.map((w) => `
+    <button type="button" class="wnav ${w.item_id === ITEM ? 'on' : ''} ${w.polled ? '' : 'off'}" data-item="${w.item_id}" ${w.scheduled ? 'disabled' : ''}>
       <span class="wnav-label">${esc(workName(w))}</span>
       <span class="wnav-meta">${fmtDay(w.published)} ${w.total == null ? (w.polled ? '—' : '未拉取') : fmtInt(w.total) + ' 评论'}${w.unanswered ? ' ' + w.unanswered + ' 问' : ''}</span>
       ${w.new ? `<span class="badge">${w.new}</span>` : ''}
@@ -976,8 +1017,7 @@ $('#works-nav').addEventListener('click', async (e) => {
   renderWorksNav();
   const w = workById(ITEM);
   if (w && !w.polled) {
-    await api('/api/refresh', { what: 'item', item: ITEM });
-    toast('这条还没拉过评论，已开始拉，大约半分钟');
+    await refreshWork(ITEM);
   }
   loadComments();
 });
@@ -990,10 +1030,10 @@ async function loadComments(scrollTop = true) {
   if (!ITEM) return;
   if (!scrollTop && composerBusy()) { $('#c-pending').hidden = false; return; }
   $('#c-pending').hidden = true;
-  const item = ITEM;
+  const item = ITEM, scope = scopedQuery();
   try {
-    const r = await api('/api/comments?item=' + encodeURIComponent(item));
-    if (item !== ITEM) return;
+    const r = await api('/api/comments?item=' + encodeURIComponent(item) + scope);
+    if (item !== ITEM || scope !== scopedQuery() || TAB !== 'comments') return;
     COMMENTS = r.comments;
     CTOPICS = r.topics || [];
     CPOLLED = r.polled;
@@ -1003,6 +1043,7 @@ async function loadComments(scrollTop = true) {
     if (FOCUS_CID) focusComment();
     else if (scrollTop) window.scrollTo({ top: 0 });
   } catch (e) {
+    if (item !== ITEM || scope !== scopedQuery()) return;
     $('#c-list').innerHTML = emptyBox('评论没拿到', esc(e.message), [['再试一次', 'reload-comments']]);
   }
 }
@@ -1010,10 +1051,11 @@ $('#c-apply').addEventListener('click', () => { $('#c-pending').hidden = true; C
 
 function renderCommentHead(r) {
   const w = workById(ITEM);
+  const xhs = platformViews.xhsActive();
   const st = r.status && (r.status.state === 'queued' || r.status.state === 'running') ? ' 正在拉取…' : '';
   $('#c-head').innerHTML = `<h2>${esc(workName(w) || '作品')}</h2>
-    <span class="dim">评论 ${fmtInt(r.total)} 本地已存一级评论 ${fmtInt(COMMENTS.length)} ${r.polled ? '拉取于 ' + fmtTime(r.polled) : '还没拉取'}${st}</span>
-    <a class="dim" href="https://www.iesdouyin.com/share/video/${esc(ITEM)}/" target="_blank" rel="noopener noreferrer">在抖音打开</a>`;
+    <span class="dim">评论 ${w?.pending_zero ? '待核对' : r.total == null ? '—' : fmtInt(r.total)} ${xhs ? "本地已存评论（含楼中楼）" : "本地已存一级评论"} ${fmtInt(COMMENTS.length)} ${r.polled ? '拉取于 ' + fmtTime(r.polled) : '还没拉取'}${st}</span>
+    <a class="dim" href="${xhs ? esc(safeUrl(w?.url) || "https://creator.xiaohongshu.com/new/note-manager") : "https://www.iesdouyin.com/share/video/"+esc(ITEM)+"/"}" target="_blank" rel="noopener noreferrer">在${xhs ? "小红书" : "抖音"}打开</a>`;
 }
 
 function passes(c, f) {
@@ -1085,6 +1127,7 @@ function renderSide(base) {
 }
 function commentCard(c) {
   const tags = [
+    c.parent ? '<span class="tag">楼中楼</span>' : '',
     c.is_me ? '<span class="tag me">我</span>' : '',
     c.is_new && !c.is_me ? '<span class="tag new">新</span>' : '',
     c.is_q ? '<span class="tag q">提问</span>' : '',
@@ -1093,10 +1136,10 @@ function commentCard(c) {
   ].join('');
   const av = recAv(c.avatar);
   const topics = c.topics.length ? `<div class="cmt-topics">${c.topics.map((t) => `<button data-act="topic" data-topic="${esc(t)}"># ${esc(t)}</button>`).join('')}</div>` : '';
-  return `<article class="cmt ${c.is_new && !c.is_me ? 'is-new' : ''} ${c.batchy ? 'is-batchy' : ''}" data-cid="${c.cid}">
+  return `<article class="cmt ${c.is_new && !c.is_me ? 'is-new' : ''} ${c.batchy ? 'is-batchy' : ''}" data-cid="${esc(c.cid)}">
     ${av ? `<img class="av" src="${esc(av)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : '<div class="av"></div>'}
     <div class="cmt-main">
-      <div class="cmt-meta"><span class="nick">${esc(nk(c.nick))}</span><span class="dim">${fmtTime(c.ctime)}</span>${c.digg ? `<span class="dim num">♥ ${fmtInt(c.digg)}</span>` : ''}${tags}</div>
+      <div class="cmt-meta"><span class="nick">${esc(nk(c.nick))}</span><span class="dim">${esc(c.date_label || fmtTime(c.ctime))}</span>${c.digg ? `<span class="dim num">♥ ${fmtInt(c.digg)}</span>` : ''}${tags}</div>
       <div class="cmt-text">${emo(esc(tx(c.text)))}</div>
       ${topics}
       ${c.my_reply ? `<div class="myreply"><span class="tag ok">✓ 你回过</span>${emo(esc(tx(c.my_reply)))}</div>` : ''}
@@ -1168,6 +1211,12 @@ $('#c-list').addEventListener('click', async (e) => {
     try { await api('/api/snippet', { text }); toast('已存进常用回复', 'accent'); await loadState(); refreshSnippetChips(); } catch (err) { toast(err.message, err.status === 409 ? '' : 'bad'); }
   }
   if (act === 'manage-snip') manageSnippets();
+  if (act === 'xcheck' && platformViews.xhsActive()) {
+    const text = $('textarea',card).value.trim();
+    if (!text) { toast('先写点什么'); return; }
+    try { const r = await commentWrite('reply',{item:ITEM,cid:c.cid,text,check:true}); toast(r.message); }
+    catch(err) { toast(err.message,'bad'); }
+  }
   if (act === 'send') {
     const text = $('textarea', card).value.trim();
     if (!text) { toast('先写点什么'); return; }
@@ -1177,7 +1226,7 @@ $('#c-list').addEventListener('click', async (e) => {
 });
 async function toggleFollow(c, card) {
   try {
-    await api('/api/followup', c.followup ? { cid: c.cid, remove: true } : { cid: c.cid, item: ITEM });
+    await commentWrite('followup', c.followup ? { cid: c.cid, item:ITEM, remove: true } : { cid: c.cid, item: ITEM });
     c.followup = !c.followup;
     const b = $('[data-act="follow"]', card);
     if (b) b.textContent = c.followup ? '★ 已跟进' : '☆ 跟进';
@@ -1200,6 +1249,7 @@ function openComposer(card, c) {
   box.innerHTML = `<textarea maxlength="300" placeholder="回复 ${esc(nk(c.nick))}…（${IS_MAC ? '⌘' : 'Ctrl'} + 回车 发送，Esc 收起）"></textarea>
     <div class="composer-bar"><div class="chips">${snippetChips()}</div></div>
     <div class="composer-tools">
+      ${platformViews.xhsActive() ? '<button type="button" class="btn ghost sm" data-act="xcheck">试填并取消</button>' : ''}
       <button type="button" class="link quiet" data-act="save-snip">＋ 存为常用回复</button>
       <span class="spacer"></span>
       <span class="count">0/300</span>
@@ -1218,17 +1268,19 @@ function openComposer(card, c) {
 function closeComposer(card) { const box = $('.composer', card); box.hidden = true; box.innerHTML = ''; }
 
 function confirmSend(c, text, card) {
-  const me = (S && S.me && S.me.nickname) || '你';
+  const me = currentBoard()?.me?.nickname || '你';
+  const item = ITEM, xhs = platformViews.xhsActive();
   showModal(`<h3>确认发出这条回复？</h3>
     <div class="confirm-row"><div class="lbl">回复给</div><div>${esc(nk(c.nick))}：${emo(esc(tx(c.text)))}</div></div>
     <div class="confirm-row"><div class="lbl">你的回复</div><div class="strong">${emo(esc(text))}</div></div>
-    <p class="note">会用「${esc(me)}」的账号公开发出，可能要过抖音审核才显示；看板里撤不回。</p>
+    <p class="note">会用「${esc(me)}」的账号公开发出，可能要过${xhs ? "小红书" : "抖音"}审核才显示；看板里撤不回。</p>
     <div class="modal-actions"><button type="button" class="btn ghost" data-close>再改改</button><button type="button" class="btn pink" id="confirm-send">确认发送</button></div>`);
   $('#confirm-send').onclick = async (ev) => {
     ev.target.disabled = true;
     ev.target.textContent = '发送中…';
     try {
-      const r = await api('/api/reply', { item: ITEM, cid: c.cid, text, confirmed: true });
+      if (xhs !== platformViews.xhsActive() || item !== ITEM) { closeModal(); return; }
+      const r = await commentWrite('reply', { item, cid: c.cid, text, confirmed: true });
       closeModal();
       if (r.status === 'submitted') {
         c.my_reply = text;
@@ -1312,7 +1364,7 @@ async function markAllSeen(ev) {
   if (ev && ev.currentTarget && ev.currentTarget.id === 'c-markseen') { if (!armed(ev.currentTarget, '再点一次确认')) return; }
   else if (Date.now() - SEEN_ARM > 3000) { SEEN_ARM = Date.now(); toast(`再按一次 E：把这条作品的 ${fmtInt(n)} 条新评论都标成已读（标了收不回来）`); return; }
   SEEN_ARM = 0;
-  await api('/api/seen', { item: ITEM });
+  await commentWrite('seen', { item: ITEM });
   COMMENTS.forEach((c) => { c.is_new = false; });
   renderComments();
   loadState();
@@ -1321,9 +1373,7 @@ async function markAllSeen(ev) {
 $('#c-markseen').addEventListener('click', markAllSeen);
 $('#c-refresh').addEventListener('click', async () => {
   if (!ITEM) return;
-  await api('/api/refresh', { what: 'item', item: ITEM });
-  toast('已开始重新拉这条的评论，大约半分钟');
-  loadState();
+  await refreshWork(ITEM);
 });
 
 /* ---------- 选题库 ---------- */
@@ -1345,6 +1395,8 @@ function prepareResearch() {
   $('#s-kind option[value="users"]').hidden = xhs;
   $('#s-kind').value = xhs ? 'all' : 'video';
   $('#s-status').textContent = '使用当前' + (xhs ? '小红书' : '抖音') + '账号搜索，关键词可能出现在搜索记录中。';
+  $('#vc-explain').textContent = xhs ? '点分析后读取这篇笔记的可见评论。结果保存在本机，可以再次打开。' : '点了才会去拉：每条视频拉最热的 300 条评论，大约 20 秒。结果存在本机，再打开不用重新拉。';
+  $('#vc-input').setAttribute('aria-label',xhs ? '小红书笔记链接' : '抖音链接或视频 ID');
   $('#vc-input').placeholder = xhs ? '粘贴小红书网页版的完整笔记链接' : '粘贴抖音链接或作品 ID';
   setRView('results');
 }
@@ -1603,8 +1655,19 @@ async function showVideoComments(it) {
 const SCENES = { comment: '评论', format: 'AI 聊天', im_doppe_single_chat: '私聊' };
 const VOICE = { 0: '还没创建', 1: '生成中', 2: '已生成', 3: '生成失败', 4: '正在从视频里提取' };
 async function loadAvatar() {
+  const xhs = platformViews.xhsActive();
+  $('#av-reload').disabled = xhs;
+  $('#av-scenes').closest('.panel').querySelector('p.note').textContent = xhs ? '当前小红书接入未提供分身场景读取。' : '开关场景、改人设都是写操作，看板这里只看不改。要改的话，在抖音 App 里改。';
+  if (xhs) {
+    $('#av-scenes').textContent = '暂无可读取的场景';
+    $('#av-voice').textContent = '平台未提供音色数据';
+    $('#av-profile').innerHTML = '平台未提供人设数据。<button class="link" type="button" data-go="mine">查看我的观众</button>';
+    $('#av-ts').textContent = '';
+    return;
+  }
   let a;
   try { a = await api('/api/avatar'); } catch (e) { $('#av-scenes').innerHTML = emptyBox('AI 分身的状态没拿到', esc(e.message), [['重新获取', 'av-reload']], false); return; }
+  if (platformViews.xhsActive()) return;
   if (a?.unavailable) {
     $('#av-scenes').innerHTML = `<p>${esc(a.unavailable)}</p><a class="link" href="https://creator.douyin.com/creator-micro/ai-application/ai-avatar" target="_blank" rel="noopener noreferrer">打开创作者中心的 AI 分身</a>`;
     $('#av-voice').textContent = '';
@@ -1647,6 +1710,7 @@ async function loadAvatar() {
   };
 }
 $('#av-reload').addEventListener('click', async () => {
+  if (platformViews.xhsActive()) return;
   await api('/api/refresh', { what: 'avatar' });
   toast('已开始重新获取，大约 15 秒');
   setTimeout(loadAvatar, 15000);
@@ -1765,14 +1829,14 @@ function showTab(t) {
   renderPageSub();
   platformViews.showPage();
   if (t === 'overview' && S) renderOverview();
-  if (t === 'comments' && !platformViews.xhsActive()) {
-    if (!ITEM && S && S.works.length) ITEM = (autoWorks()[0] || S.works[0]).item_id;
+  if (t === 'comments') {
+    chooseCommentWork();
     renderWorksNav();
     loadComments();
   }
   if (t === 'research') { prepareResearch(); loadIdeas(); }
   if (AN.pages.includes(t)) AN.show(t);
-  if (t === 'avatar' && !platformViews.xhsActive()) loadAvatar();
+  if (t === 'avatar') loadAvatar();
   if (S) renderHeader();
   if (t !== 'comments') window.scrollTo({ top: 0 });
   emit('dy:tab', t);
@@ -1798,8 +1862,9 @@ function paletteItems(q) {
     const nq = sumAuto('unanswered'), nn = sumAuto('new');
     add('评论', '看待回复的提问', nq + ' 个', () => $('.stat-link[data-goto="unreplied"]').click(), '未回复 提问');
     add('评论', '看新评论', nn + ' 条', () => $('.stat-link[data-goto="new"]').click(), '新的');
-    S.works.filter((w) => w.polled || w.label).forEach((w) => add('作品', workName(w), w.total == null ? '未拉取' : fmtInt(w.total) + ' 评论' + (w.new ? ' 新 ' + w.new : ''), () => {
-      if (!w.polled) { api('/api/refresh', { what: 'item', item: w.item_id }).then(() => toast('这条还没拉过评论，已开始拉，大约半分钟')); }
+    currentWorks().filter((w) => w.polled || w.label).forEach((w) => add('作品', workName(w), w.total == null ? '未拉取' : fmtInt(w.total) + ' 评论' + (w.new ? ' 新 ' + w.new : ''), () => {
+      if (w.scheduled) { toast('定时作品尚未发布。'); return; }
+      if (!w.polled) { refreshWork(w.item_id); }
       resetFilters(); ITEM = w.item_id; CUR = null; switchTab('comments');
     }, w.item_id));
   }
@@ -1928,7 +1993,7 @@ document.addEventListener('keydown', (e) => {
   if (key === '/') { switchTab('research'); setRView('results'); $('#s-q').focus(); e.preventDefault(); return; }
   if (e.shiftKey && key === 'r') { AN.toggleRec(); e.preventDefault(); return; }
   if ('123456789'.includes(key) && key.length === 1) { switchTab(TABS[Number(key) - 1]); return; }
-  if (TAB !== 'comments' || platformViews.xhsActive()) return;
+  if (TAB !== 'comments') return;
   if (key === 'j' || key === 'ArrowDown') { moveCur(1); e.preventDefault(); return; }
   if (key === 'k' || key === 'ArrowUp') { moveCur(-1); e.preventDefault(); return; }
   if (key === 'e') { markAllSeen(); return; }
@@ -1945,20 +2010,36 @@ document.addEventListener('keydown', (e) => {
 window.DY = {
   last: LAST, api, esc, setNum, emo, fmtInt, fmtWan, fmtTime, fmtDay, fmtClock, signed, safeUrl, store, toast,
   state: () => platformViews.xhsActive() ? platformViews.boardData() : S, tab: () => TAB, rec: REC, workName,
-  autoWorks: () => platformViews.xhsActive() ? (platformViews.boardData()?.works || []) : autoWorks(),
-  sumAuto: k => platformViews.xhsActive() ? (platformViews.boardData()?.works || []).reduce((n,w) => n + (w[k] || 0), 0) : sumAuto(k),
-  go: (t) => switchTab(t), openTopic: (name) => platformViews.xhsActive() ? switchTab('mine') : openTopic(name), login: () => startLogin(), titles: TITLES,
-  nk, tx, goComment: (item, cid, reply) => platformViews.xhsActive() ? platformViews.gotoXhsComment(item,cid) : gotoComment(item, cid, reply),
+  autoWorks, sumAuto,
+  go: (t) => switchTab(t), openTopic, login: () => startLogin(), titles: TITLES,
+  nk, tx, goComment: gotoComment,
 };
 const platformViews = createPlatformViews({
   $, $$, api, store, toast, esc, fmtInt, fmtTime, safeUrl, nk, tx, showModal, closeModal,
-  state: () => S, tab: () => TAB, showTab, switchTab, loadState,
+  state: () => S, tab: () => TAB, showTab, switchTab, loadState, gotoComment,
 });
 
+document.addEventListener('creator-platform', () => {
+  ITEM = null; CPOLLED = null; FOCUS_CID = null; CUR = null; PREFILL = ''; BACK = null;
+  COMMENTS = []; SHOWN = []; CTOPICS = []; INS_KEY = ''; resetFilters();
+  $('#c-list').replaceChildren(); $('#c-head').replaceChildren(); $('#c-side').replaceChildren();
+  $('#xhs-progress').hidden = true;
+});
 window.addEventListener('xhs-board-ready', () => {
   if (!platformViews.xhsActive()) return;
   if (S) renderHeader();
   if (S && TAB === 'overview') renderOverview();
+  if (TAB === 'comments') {
+    chooseCommentWork(); renderWorksNav();
+    if (ITEM && (CPOLLED == null || workById(ITEM)?.polled !== CPOLLED)) loadComments(false);
+    const board = currentBoard(), status = $('#xhs-progress');
+    status.hidden = false;
+    const c = board?.coverage, sync = board?.sync || {}, errors = Object.keys(sync.errors || {}).length;
+    status.textContent = c ? '已同步 '+c.sampled+' / '+c.published+' 篇已发布笔记'
+      + (c.latest ? ' · 最近采样 '+fmtTime(c.latest) : '') + (c.stale ? ' · '+c.stale+' 篇超过 24 小时' : '')
+      + (board.running ? ' · 正在同步 '+(sync.done || 0)+' / '+(sync.total ?? '…') :
+        sync.error ? ' · '+sync.error : errors ? ' · '+errors+' 篇未完成' : '') : '';
+  }
   emit('dy:state');
   if (TAB === 'brief') AN.show('brief');
 });

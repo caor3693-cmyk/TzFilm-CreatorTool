@@ -50,7 +50,7 @@ try:
     )
     from douyin_result import biz_ok, body, err_text, inner
     from comment_snapshots import CommentSnapshots, VC_CAP, collect_douyin_comments
-    from input_values import cut, fmt_wan, to_int
+    from input_values import compact_count, cut, fmt_wan, to_int
     from work_references import NOTE_ID, https_only, note_key, share_link, signed_link
     from idea_library import IdeaLibrary
     from research_cache import ResearchCache, clean_transcript
@@ -395,7 +395,7 @@ def missing_monitor_command(args):
     return bool(platforms.preferred_profile()) or tuple(args) in _official_missing
 
 
-def browser_read(command_args, *, local_metrics=False, write=False):
+def douyin_browser():
     profile = platforms.preferred_profile()
     if not profile:
         entries = platform_bridge.profiles()["profiles"]
@@ -405,6 +405,11 @@ def browser_read(command_args, *, local_metrics=False, write=False):
         if not preferred:
             raise platform_bridge.BridgeError(503, "请在「平台接入」选择已登录抖音的桌面浏览器。")
         profile = preferred["id"]
+    return profile
+
+
+def browser_read(command_args, *, local_metrics=False, write=False, profile=None):
+    profile = profile or douyin_browser()
     return platform_bridge.command(
         [*platform_bridge.profile_args(profile), *command_args[:2], "-f", "json", *command_args[2:]],
         platform="douyin", local_metrics=local_metrics, write=write,
@@ -420,17 +425,30 @@ def metric_count(value):
 
 
 def browser_profile():
-    current = platforms.preferred_profile()
-    if _browser_account.get("preferred") == current and time.monotonic() - _browser_account.get("ts", -60) < 40:
+    current = douyin_browser()
+    owner = platforms.douyin_owner()
+    if not owner or not platforms.preferred_profile():
+        # A legacy selection has no verified identity. Match its works before accepting any metrics.
+        result = platforms.read({"profile": current, "platform": "douyin"})
+        if isinstance(result, tuple):
+            raise platform_bridge.BridgeError(result[0], result[1]["message"])
+        owner = platforms.douyin_owner()
+        if not owner:
+            raise platform_bridge.BridgeError(409, "未能核对抖音账号，暂停更新资料和粉丝数。")
+    if (_browser_account.get("preferred") == current and _browser_account.get("owner") == owner
+            and time.monotonic() - _browser_account.get("ts", -60) < 40):
         return _browser_account["data"]
-    rows = browser_read(["tzfilm-douyin", "profile"], local_metrics=True)
+    rows = browser_read(["tzfilm-douyin", "profile"], local_metrics=True, profile=current)
     item = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+    if (current != platforms.preferred_profile() or owner != platforms.douyin_owner()
+            or (owner and owner != item.get("owner"))):
+        raise platform_bridge.BridgeError(409, "抖音账号已变化，已暂停更新账号资料和粉丝数。请先核对作品目录。")
     data = {key: metric_count(item.get(key)) for key in ("followers", "following", "likes", "works")}
     if data["followers"] is None:
         raise platform_bridge.BridgeError(502, "抖音创作中心未返回粉丝数。")
     data.update({key: item.get(key) or "" for key in ("nickname", "avatar", "signature")})
     data["ts"] = int(time.time())
-    _browser_account.update(preferred=current, ts=time.monotonic(), data=data)
+    _browser_account.update(preferred=current, owner=owner, ts=time.monotonic(), data=data)
     return data
 
 
@@ -528,13 +546,41 @@ def task_works():
         cursor = nxt
     db.executemany("""INSERT INTO works(item_id,created,label,ord,source_title,total) VALUES(?,?,?,?,?,?)
              ON CONFLICT(item_id) DO UPDATE SET ord=excluded.ord,created=excluded.created,
+             published_at=excluded.created,publication_state='published',
              source_title=COALESCE(excluded.source_title,works.source_title),
              total=COALESCE(excluded.total,works.total)""", records.values())
     return True, ""
 
 
-def recent_items():
-    return [r["item_id"] for r in db.query("SELECT item_id FROM works ORDER BY ord ASC, created DESC LIMIT ?", (RECENT_WORKS,))]
+def douyin_catalog():
+    profile = platforms.preferred_profile()
+    archive = (platforms.browser_snapshot(profile, "douyin") or {}).get("items", [])
+    return {r["aweme_id"]: r for r in archive if r.get("aweme_id")}
+
+
+def publication(work, stats, now):
+    # The last catalogue also covers databases upgraded before the next platform read.
+    published = work["published_at"] or stats.get("published_at") or work["created"]
+    state = work["publication_state"] or stats.get("status")
+    if (published or 0) > now and state in (None, "published", 0, "0"):
+        state = "scheduled"
+    return published, state
+
+
+def recent_items(metrics=None):
+    metrics = douyin_catalog() if metrics is None else metrics
+    now = int(time.time())
+    result = []
+    for work in db.query("""SELECT item_id,created,published_at,publication_state FROM works
+                         WHERE ord<999 ORDER BY ord ASC, created DESC"""):
+        iid = work["item_id"]
+        published, state = publication(work, metrics.get(iid, {}), now)
+        if (published or 0) > now or state in ("scheduled", "draft", "reviewing", "private", "prohibited", "deleted"):
+            continue
+        result.append(iid)
+        if len(result) >= RECENT_WORKS:
+            break
+    return result
 
 
 def store_page(iid, cs, me, now):
@@ -580,7 +626,6 @@ def comment_page(args, user=False):
 
 def refresh_comments(iid):
     me = my_nick()
-    had = db.one("SELECT COUNT(*) AS n FROM comments WHERE item_id=?", (iid,))["n"]
     now = int(time.time())
     cursor, fetched, total, err, first_ct = "0", 0, None, "", None
     while fetched < COMMENT_CAP:
@@ -594,6 +639,9 @@ def refresh_comments(iid):
         count = metric_count(b.get("total"))
         if count is not None:
             total = count
+        if not isinstance(b.get("comments"), list) and count != 0:
+            err = "抖音没有返回可核对的评论列表。"
+            break
         cs = b.get("comments") or []
         store_page(iid, cs, me, now)
         for c in cs:
@@ -605,15 +653,16 @@ def refresh_comments(iid):
         if not b.get("has_more") or not cs or not nxt or nxt == cursor:
             break
         cursor = nxt
-    if fetched or total is not None:
-        db.execute("UPDATE works SET total=COALESCE(?,total), polled=? WHERE item_id=?", (total, now, iid))
+    if fetched or not err:
+        # An empty first poll is a baseline too. Only mark existing rows on initial import.
+        db.execute("""UPDATE works SET total=COALESCE(?,total),
+                      seen=CASE WHEN polled IS NULL AND ? > 0 THEN MAX(COALESCE(seen,0),?) ELSE seen END,
+                      polled=? WHERE item_id=?""", (total, fetched, now, now, iid))
         if first_ct:
             db.execute("""UPDATE works SET first_comment = CASE WHEN first_comment IS NULL OR first_comment > ? THEN ?
                  ELSE first_comment END WHERE item_id=?""", (first_ct, first_ct, iid))
         if total is not None:
             db.execute("INSERT OR REPLACE INTO comment_totals(item_id, ts, total) VALUES(?,?,?)", (iid, now, total))
-        if had == 0:  # 第一次拉这条：已有评论都算看过，之后来的才算「新」
-            db.execute("UPDATE works SET seen=? WHERE item_id=?", (now + 1, iid))
     return (not err), err
 
 
@@ -767,9 +816,17 @@ def followup_set():
     return {r["cid"] for r in db.query("SELECT cid FROM followups WHERE done=0")}
 
 
+_classified_comments = (None, None)
+
+
 def analyze():
-    """把库里所有评论打好标签，返回 {作品 ID: [评论…]}。
+    """把库里所有评论打好标签，返回只读使用的 {作品 ID: [评论…]}。
     铁粉 = 在 2 条以上作品下留过言的人（疑似批量的不算）。认人优先用抖音给的用户 ID，老数据没有 ID 的按昵称认。"""
+    global _classified_comments
+    version = db.revision()
+    cached_version, cached = _classified_comments
+    if version is not None and version == cached_version:
+        return cached
     my_map, follows, comp = my_reply_map(), followup_set(), compile_topics(get_topics())
     seen = {w["item_id"]: w["seen"] for w in db.query("SELECT item_id, seen FROM works")}
     by_item = {}
@@ -777,6 +834,9 @@ def analyze():
         by_item.setdefault(r["item_id"], []).append(r)
     out = {iid: classify_comments(rows, seen.get(iid) or 0, my_map, follows, comp) for iid, rows in by_item.items()}
     mark_regulars(out)
+    # Concurrent edits can invalidate a multi-query read. Never cache a mixed or uncommitted result.
+    if version is not None and version == db.revision():
+        _classified_comments = version, out
     return out
 
 
@@ -822,25 +882,31 @@ def api_state(_qs):
     midnight = int(time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1)))
     before = [c for t, c in rows if t < midnight]
     today0 = before[-1] if before else next((c for t, c in rows[:-1] if t >= midnight), None)
-    data, recent = analyze(), set(recent_items())
-    profile = platforms.preferred_profile()
-    archive = (platforms.browser_snapshot(profile, "douyin") or {}).get("items", [])
-    metrics = {r["aweme_id"]: r for r in archive if r.get("aweme_id")}
+    metrics = douyin_catalog()
+    data, recent = analyze(), set(recent_items(metrics))
+    # Batch sparklines and baselines. Use public samples on both ends of a comparison.
+    history = defaultdict(list)
+    # Seek by the (item_id, ts) index. Keep 60 points even for works no longer being polled.
+    for point in db.query("""SELECT w.item_id,h.ts,h.total FROM works w
+            JOIN comment_totals h ON h.item_id=w.item_id AND h.ts>=MIN(?,COALESCE((
+                SELECT ts FROM comment_totals t WHERE t.item_id=w.item_id AND t.total IS NOT NULL
+                ORDER BY ts DESC LIMIT 1 OFFSET 59),0))
+            WHERE h.total IS NOT NULL ORDER BY w.item_id,h.ts""", (now - 2 * 86400,)):
+        history[point["item_id"]].append([point["ts"], point["total"]])
     works = []
     for w in db.query("SELECT * FROM works ORDER BY ord ASC, created DESC"):
         items = data.get(w["item_id"], []) if w["polled"] else []
         open_q = [i for i in items if i["is_q"] and not i["my_reply"] and not i["batchy"]]
-        totals = [[r["ts"], r["total"]] for r in
-                  db.query("SELECT ts, total FROM comment_totals WHERE item_id=? ORDER BY ts DESC LIMIT 60", (w["item_id"],))][::-1]
-        b = db.one("SELECT ts, total FROM comment_totals WHERE item_id=? AND ts>=? ORDER BY ts ASC LIMIT 1",
-               (w["item_id"], now - 86400))
-        grow = ({"d": w["total"] - b["total"], "span": now - b["ts"]}
-                if b and totals and b["ts"] < totals[-1][0] and w["total"] is not None else None)
+        samples = history.get(w["item_id"], [])
+        totals = samples[-60:]
+        grow = audience_metrics.comment_growth(samples, now)
         stats = metrics.get(w["item_id"], {})
+        published, state = publication(w, stats, now)
         works.append({"item_id": w["item_id"], "label": w["label"], "source_title": w["source_title"] or stats.get("title"),
                       "metrics": {k: stats.get(k) for k in ("play_count", "digg_count", "collect_count", "share_count")} if stats else None,
                       "created": w["created"],
-                      "published": w["created"], "total": w["total"], "polled": w["polled"],
+                      "published": published, "scheduled": state == "scheduled", "publication_state": state,
+                      "total": w["total"], "polled": w["polled"],
                       "stored": len(items), "new": sum(1 for i in items if i["is_new"] and not i["is_me"]),
                       "unanswered": len(open_q), "new_q": sum(1 for i in open_q if i["is_new"]),
                       "today": sum(1 for i in items if i["ctime"] >= midnight and not i["is_me"]),
@@ -879,6 +945,15 @@ def api_state(_qs):
 
 def api_comments(qs):
     iid = qs.get("item", "")
+    if qs.get("platform") == "xiaohongshu":
+        archive, snapshots, groups = xhs_comment_groups()
+        note = next((w for w in archive.get("items", []) if w["id"] == iid), None)
+        if not note:
+            return 404, {"message": "当前账号没有这篇笔记。"}
+        return {"item": iid, "comments": [public_comment(c) for c in groups.get(iid, [])],
+                "polled": snapshots[iid].get("synced_at"),
+                "total": None if audience_metrics.xhs_count_pending(note, snapshots[iid]) else compact_count(note.get("comments")),
+                "topics": [t["name"] for t in get_topics()]}
     if not iid.isdigit():
         return 400, {"message": "参数不对"}
     w = db.one("SELECT * FROM works WHERE item_id=?", (iid,))
@@ -900,9 +975,14 @@ def api_insights(qs):
         return 400, {"message": "参数不对"}
     now = int(time.time())
     since = now - int(days) * 86400 if days != "0" else 0
-    labels = {w["item_id"]: w["label"] for w in db.query("SELECT item_id, label FROM works")}
+    if qs.get("platform") == "xiaohongshu":
+        archive, _, groups = xhs_comment_groups()
+        labels = {w["id"]: w.get("label") or w["title"] for w in archive.get("items", [])}
+    else:
+        groups = analyze()
+        labels = {w["item_id"]: w["label"] for w in db.query("SELECT item_id, label FROM works")}
     pool, skipped, used_works = [], {"batchy": 0, "emoji": 0}, set()
-    for item_id, items in analyze().items():
+    for item_id, items in groups.items():
         if iid and item_id != iid:
             continue
         for c in items:
@@ -1144,7 +1224,7 @@ def api_search(qs):
         if DEMO or kind == "users":
             return 400, {"message": "请选择正式看台的小红书笔记搜索。"}
         try:
-            items = xhs_research.search(platforms.preferred_profile(), kw, int(pt), 20, sort, kind)
+            items = xhs_research.search(platforms.preferred_profile("xiaohongshu"), kw, int(pt), 20, sort, kind)
         except platform_bridge.BridgeError as error:
             return error.status, error.payload()
         for item in items:
@@ -1198,7 +1278,7 @@ def api_videocomments(qs):
     iid = qs.get("id", "")
     if NOTE_ID.fullmatch(iid) and not DEMO:
         try:
-            rows = xhs_research.comments(platforms.preferred_profile(), (research_cache.video(iid) or {}).get("link"))
+            rows = xhs_research.comments(platforms.preferred_profile("xiaohongshu"), (research_cache.video(iid) or {}).get("link"))
             return {"comments": rows, "total": None}
         except platform_bridge.BridgeError as error:
             return error.status, error.payload()
@@ -1470,7 +1550,7 @@ def api_analysis_start(b):
             link = (research_cache.video(vid) or {}).get("link")
         if not signed_link(link) or note_key(link) != vid:
             return 400, {"message": "请重新选择含完整链接的小红书笔记。"}
-        meta.update(profile=platforms.preferred_profile(), link=link)
+        meta.update(profile=platforms.preferred_profile("xiaohongshu"), link=link)
     with VC_LOCK:
         snap = comment_snapshots.latest(vid)
         if snap and not b.get("fresh"):
@@ -2009,12 +2089,28 @@ analysis_jobs = AnalysisJobs(db, AN_KINDS, Task, run_analysis_report, log_analys
 def an_params(kind, b):
     p = b if isinstance(b, dict) else {}
     xhs = p.get("platform") == "xiaohongshu"
-    profile = platforms.preferred_profile() if xhs and not DEMO else None
+    profile = platforms.preferred_profile("xiaohongshu") if xhs and not DEMO else None
     if xhs and not profile:
         return None, "请在正式看台的平台接入中选好浏览器。"
+    if xhs and "profile" in p and p["profile"] != profile:
+        return None, "小红书账号已切换，请重新估算后确认。"
     result, error = _analysis_params(kind, p, profile)
     if result is not None and xhs:
         result.update(platform="xiaohongshu", profile=profile, local_only=p.get("local_only") is True)
+    if result is not None and kind == "radar" and "selected" in p and not result.get("resume_id"):
+        selected = p["selected"]
+        if not isinstance(selected, list) or not 1 <= len(selected) <= result["n"] or not all(isinstance(v, str) for v in selected):
+            return None, "请至少勾选一个候选作品，并核对样本数量。"
+        if len(set(selected)) != len(selected):
+            return None, "候选作品重复，请重新筛选。"
+        per = -(-result["n"] // len(result["keywords"]))
+        sample_task = Task(None, "radar", result)
+        available = set()
+        for keyword in result["keywords"]:
+            available.update((research_cache.search(research_key(sample_task, keyword), result["days"], per) or [])[:per])
+        if not set(selected).issubset(available) or any(not research_cache.video(v) for v in selected):
+            return None, "候选列表已更新，请重新打开人工筛选。"
+        result["selected"] = selected
     return result, error
 
 
@@ -2087,8 +2183,10 @@ def an_estimate(kind, p):
                 "notes": ["使用这份报告保存的视频提炼、评论和当时的定位，只补一次汇总，费用按实际用量计算。"]}
     if p.get("platform") == "xiaohongshu" and kind in ("radar", "pulse", "bench"):
         keywords = p.get("keywords", [])
-        sample = p.get("n", 0)
+        sample = len(p["selected"]) if "selected" in p else p.get("n", 0)
         reads = len(keywords) + min(sample, 10) if kind == "radar" else len(keywords) if kind == "pulse" else 2 * len(p["vids"])
+        if kind == "radar" and "selected" in p:
+            reads = min(sample, 10)
         ai = sample + 1 if kind == "radar" else 1 if kind == "pulse" else len(p["vids"]) + int(len(p["vids"]) > 1)
         enabled = bool(deepseek.key()[0]) and not p.get("local_only")
         return {"cli": reads, "ai": ai if enabled else 0, "tokens": ai * 5000 if enabled else 0, "cost": None if enabled else 0,
@@ -2111,6 +2209,8 @@ def an_estimate(kind, p):
                 cli += -(-per // 10)
             else:
                 known += [v for v in hit[:per] if v not in known]
+        if "selected" in p:
+            known, missing, cli = p["selected"], 0, 0
         if missing:      # 还没搜过：按最坏情况估
             cli += min(10, p["n"])
             fast = p["n"]
@@ -2120,7 +2220,7 @@ def an_estimate(kind, p):
             cli += sum(1 for v in known[:10] if not comment_snapshots.latest(v) and not research_cache.has_comments(v))
             fast = sum(1 for v in known if not research_cache.has_digest(v))
         deep = 1
-        tin, tout = fast * 2400 + 9000, fast * 350 + 2500
+        tin, tout = fast * 2400 + 9000, fast * 350 + 3500
         notes += [f"搜索「{'、'.join(p['keywords'])}」会用你的账号发起，会进你的抖音搜索记录",
                   "搜索结果自带截断版的文字稿，够做主题分析，不另外拉全文", "前 10 条各拉一页评论，看观众在问什么"]
         if not cli:
@@ -2210,7 +2310,7 @@ def api_an_tasks(_qs):
 
 
 def api_an_reports(qs):
-    return {"reports": report_history.list(qs.get("kind"), qs.get("platform") or "douyin", platforms.preferred_profile())}
+    return {"reports": report_history.list(qs.get("kind"), qs.get("platform") or "douyin", platforms.preferred_profile("xiaohongshu"))}
 
 
 def api_an_report(qs):
@@ -2303,7 +2403,9 @@ def comments_light(task, vid):
     else:
         d = task.cli(["comment", "list", "--video-id", vid, "--page-size", "50", "--page-token", "0"])
         if not biz_ok(d):
-            return []
+            raise platform_bridge.BridgeError(502, "抖音评论读取失败。")
+        if not isinstance((body(d) or {}).get("comments"), list) and (body(d) or {}).get("total") != 0:
+            raise platform_bridge.BridgeError(502, "抖音没有返回可核对的评论列表。")
         cs = [{"cid": str(c.get("cid") or ""), "text": c.get("text") or "", "digg": int(c.get("digg_count") or 0),
                "ctime": int(c.get("create_time") or 0), "nick": (c.get("user") or {}).get("nickname") or "",
                "u": str((c.get("user") or {}).get("sec_uid") or ""), "replies": 0}
@@ -2396,16 +2498,49 @@ def no_ai_note(task=None):
 
 
 RADAR_SYSTEM = AI_GUARD + """
-你在帮一个短视频博主看清某个赛道最近都在讲什么。会给你一批近期高赞视频（每条有编号、作者、点赞数、标题，以及已经提炼好的话题、角度、形式、钩子、观点），还有这些视频评论区里的高赞评论。
-输出 json：
-{"summary": "三四句话：这个赛道这几天在讲什么、挤不挤、观众在意什么",
- "clusters": [{"name": "话题簇的名字，10 个字以内", "what": "这一簇都在讲什么，一句话", "videos": [1, 2]}],
- "fresh": [{"topic": "只有一两个人在讲、但值得注意的话题", "why": "它新在哪、独特在哪", "videos": [3], "new": true}],
- "audience": {"focus": ["观众最在意的点，最多 5 条"], "questions": ["评论里反复出现的问题，最多 6 条，合并同类"]},
- "creators": [{"author": "作者名，照抄给你的", "what": "他这几条在讲什么，一句话"}],
- "suggestions": [{"title": "选题", "angle": "从哪个角度切", "why_now": "为什么现在做", "why_you": "为什么适合这位博主来讲"}]}
-要求：clusters 给 4 到 8 个，把意思相近的视频归在一起，每条视频最多进一个簇，videos 里填视频编号；fresh 给 0 到 4 个，new 表示它不在「上一期的话题」里（没给上一期就都填 false）；creators 写样本里点赞最高的几位作者，最多 8 个；suggestions 给 3 到 5 个，要避开已经挤满人的话题，结合博主的定位，用「你」称呼博主，不要照搬别人的选题。
-只输出上面结构的 JSON。summary 不超过 120 字，其他解释性字段每项不超过 50 字。"""
+请用给定样本帮博主选择下一条选题。先归类，再给有依据的建议。只返回紧凑 JSON，不重复作者清单、标题、统计和原始评论。
+{"summary":"一句话结论，60 字以内",
+ "clusters":[{"name":"话题","what":"共同角度","videos":[1,2]}],
+ "suggestions":[{"title":"选题","angle":"拍法","why_now":"样本依据","why_you":"适合你的理由"}],
+ "fresh":[{"topic":"少见话题","why":"特别之处","videos":[3],"new":false}],
+ "audience":{"focus":["关注点"],"questions":["常见问题"]}}
+clusters 只给 1 到 5 个有证据的话题，编号从 1 开始，每条作品至多归入一组。
+suggestions 给 2 到 3 个不同角度，结合博主定位，不照搬标题。每个解释字段不超过 26 字。
+fresh 至多 2 条，仅当能对照上一期确认新增时 new 才为 true。观众关注点和问题各至多 3 条，只根据读到的评论总结。
+没有依据的可选项用空数组。优先完整输出话题和选题，禁止推测未读取的评论。"""
+
+
+def radar_candidates(task):
+    p = task.params
+    kws, days, n = p["keywords"], p["days"], p["n"]
+    per = -(-n // len(kws))
+    vids = []
+    for kw in kws:
+        for v in search_videos(task, kw, days, per):
+            if v not in vids:
+                vids.append(v)
+    info = {v: research_cache.video(v) for v in vids}
+    vids = sorted(vids, key=lambda v: -(info[v]["likes"] or 0))[:n]
+    return vids, info
+
+
+def api_radar_candidates(body):
+    if DEMO:
+        return 409, {"message": "请在已登录的正式看台筛选实际作品。"}
+    raw = body.get("params")
+    if not isinstance(raw, dict):
+        return 400, {"message": "缺少筛选条件。"}
+    p, err = an_params("radar", {k: v for k, v in raw.items() if k not in ("selected", "resume_id")})
+    if err:
+        return 400, {"message": err}
+    task = Task(None, "radar", p)
+    try:
+        vids, info = radar_candidates(task)
+    except platform_bridge.BridgeError as exc:
+        return exc.status, exc.payload()
+    except RuntimeError as exc:
+        return 502, {"message": str(exc)}
+    return {"items": [{"id": v, **vid_public(v, info[v])} for v in vids], "cli_calls": task.cli_calls}
 
 
 def run_radar(task):
@@ -2424,33 +2559,38 @@ def run_radar(task):
     has_ai = bool(deepseek.key()[0]) and not task.params.get("local_only")
     task.steps = 4 if has_ai else 2
     task.at(1, "搜索近期高赞笔记" if task_is_xhs(task) else "搜索近期高赞视频")
-    per = -(-n // len(kws))
-    vids = []
-    for kw in kws:
-        for v in search_videos(task, kw, days, per):
-            if v not in vids:
-                vids.append(v)
-    info = {v: research_cache.video(v) for v in vids}
-    vids = sorted(vids, key=lambda v: -(info[v]["likes"] or 0))[:n]
+    if "selected" in p:
+        vids = p["selected"]
+        info = {v: research_cache.video(v) for v in vids}
+        vids = sorted(vids, key=lambda v: -(info[v]["likes"] or 0))
+    else:
+        vids, info = radar_candidates(task)
     if not vids:
         raise RuntimeError("没搜到视频，换个关键词或者把时间放宽到 7 天")
     key, win = "、".join(kws), "近 1 天" if days == 1 else "近 7 天"
     L = lambda v: info[v]["likes"] or 0  # noqa: E731
     total_likes = sum(L(v) for v in vids)
     task.at(2, "看前 10 条的评论")
-    qs_all, cm_lines, failed_comments = [], [], []
-    for v in vids[:10]:
+    qs_all, cm_lines = [], []
+    planned, succeeded, failed = min(10, len(vids)), 0, 0
+    for v in vids[:planned]:
         try:
             pool, _ = video_discussion.comment_pool(comments_light(task, v), info[v]["author"], timed=not task_is_xhs(task))
         except platform_bridge.BridgeError as error:
-            if not task_is_xhs(task):
-                raise
-            failed_comments.append(str(error))
+            failed += 1
             if error.status in (401, 429, 503):
                 break
             continue
+        succeeded += 1
         qs_all += [(c, v) for c in pool if c["is_q"]]
         cm_lines += [(c["digg"], safe_text(c["text"], 120)) for c in pool[:12]]
+    coverage = f"评论读取计划 {planned} 条作品，成功 {succeeded} 条，失败 {failed} 条，未尝试 {planned - succeeded - failed} 条。"
+    if not succeeded:
+        coverage += "本次没有可用评论样本，不能判断观众提问。"
+    elif not cm_lines:
+        coverage += "已读内容中没有可用于归纳的评论。"
+    elif failed:
+        coverage += "观众提问仅覆盖成功读取的评论。"
     qs_all.sort(key=lambda t: -t[0]["digg"])
     by_author = defaultdict(list)
     for v in vids:
@@ -2473,12 +2613,11 @@ def run_radar(task):
         before = report_history.previous_topics("radar", research_key(task, key), "大家都在讲什么")
         cm_lines.sort(key=lambda t: -t[0])
         user = (me_context() + f"\n\n赛道关键词：{key}（{win}）\n\n视频（共 {len(vids)} 条）：\n" + "\n".join(lines)
-                + "\n\n评论区高赞评论（[点赞] 正文）：\n" + "\n".join(f"[{d}] {t}" for d, t in cm_lines[:60])
+                + "\n\n" + coverage + "\n评论区高赞评论（[点赞] 正文）：\n" + "\n".join(f"[{d}] {t}" for d, t in cm_lines[:60])
                 + ("\n\n上一期的话题：" + "、".join(before) if before else "\n\n没有上一期。") + "\n\n请输出 json。")
-    if failed_comments:
-        blocks.append({"t": "note", "text": "部分笔记的评论未能读取。已保留搜索样本，观众提问仅覆盖读到的评论。" + failed_comments[0]})
+    blocks.append({"t": "note", "text": coverage})
     if qs_all:
-        blocks.append({"t": "quotes", "title": "评论区在问什么", "note": "从前 10 篇笔记可见评论中按点赞排序。" if task_is_xhs(task) else "前 10 条视频各看了最热的一页评论，按点赞排。",
+        blocks.append({"t": "quotes", "title": "评论区在问什么", "note": f"从 {succeeded} 条作品已读评论中按点赞排序。",
                        "items": [{"text": c["text"], "digg": c["digg"], "vid": v} for c, v in qs_all[:10]]})
     top_authors = sorted(by_author.items(), key=lambda kv: (-len(kv[1]), -sum(L(v) for v in kv[1])))[:8]
     blocks.append({"t": "items", "title": "样本中的博主", "ai": False, "items": [
@@ -2494,10 +2633,13 @@ def run_radar(task):
         {"vid": v, "digest": (lambda d: f"{d['topic']}｜{d['angle']}" if d else "")(digests.get(v))} for v in vids]})
     blocks.append({"t": "note", "text": f"样本来自小红书「{key}」{win}的搜索结果，按点赞排序。" if task_is_xhs(task) else f"样本是用你的账号搜「{key}」、按最多点赞筛{win}得到的，会进你的抖音搜索记录。它不是这个赛道的全部，只是点赞最高的一批。"})
     base = (f"赛道雷达：{key}（{win}）", research_key(task, key), blocks, {v: vid_public(v, info[v]) for v in vids})
+    if "selected" in p:
+        blocks[0]["items"][0][2] = f"「{key}」{win}人工选入"
+        blocks.append({"t": "note", "text": f"本报告仅统计你勾选的 {len(vids)} 个样本。"})
     if not has_ai:
         return base
     snapshot = {"messages": [{"role": "system", "content": RADAR_SYSTEM}, {"role": "user", "content": user}],
-                "has_previous": bool(before)}
+                "has_previous": bool(before), "has_comments": bool(cm_lines)}
     if task.id > 0:
         analysis_jobs.checkpoint(task, base, snapshot)
     task.at(4, "汇总成报告")
@@ -2511,7 +2653,7 @@ def summarize_radar(task, base, snapshot):
         blocks = radar_summary_blocks(obj, local, info, snapshot)
     except RuntimeError as error:
         task.summary_error = str(error)
-        reason = "AI 汇总被截断" if isinstance(error, AIOutputTruncated) else str(error)
+        reason = "AI 汇总被截断，可关闭本次深度思考后只补汇总" if isinstance(error, AIOutputTruncated) else str(error)
         blocks = [{"t": "note", "summary_notice": True, "text": reason + "。样本和已完成的提炼已保存，可只补汇总。"}, *local]
     return title, key, blocks, info
 
@@ -2561,7 +2703,7 @@ def radar_summary_blocks(o, local, info, snapshot):
     if fresh:
         blocks.append({"t": "items", "title": "新且独特的", "ai": True, "items": fresh[:4]})
     aud = o.get("audience") if isinstance(o.get("audience"), dict) else {}
-    if strs(aud.get("focus"), 5) or strs(aud.get("questions"), 6):
+    if snapshot.get("has_comments", True) and (strs(aud.get("focus"), 5) or strs(aud.get("questions"), 6)):
         blocks.append({"t": "items", "title": "观众在关注什么", "ai": True, "items":
                        [{"title": t} for t in strs(aud.get("focus"), 5)]
                        + [{"title": "在问：" + t} for t in strs(aud.get("questions"), 6)]})
@@ -2574,8 +2716,11 @@ def radar_summary_blocks(o, local, info, snapshot):
         raise RuntimeError("AI 的汇总缺少可用的话题分类或选题建议")
     blocks.extend(b for b in local if b["t"] == "quotes")
     authors = next(b for b in local if b["t"] == "items")
-    blocks.append({**authors, "title": "博主们各自在讲什么", "ai": bool(what),
-                   "items": [{**item, "text": what.get(item["title"], "")} for item in authors["items"]]})
+    # Older reports have explicit author summaries. Compact reports reuse the saved per-work digests.
+    details = {v["vid"]: v.get("digest") for b in local if b["t"] == "videos" for v in b["items"]}
+    blocks.append({**authors, "title": "博主们各自在讲什么", "ai": bool(what or any(details.values())),
+                   "items": [{**item, "text": what.get(item["title"]) or "、".join(
+                       details[v] for v in item["vids"] if details.get(v))} for item in authors["items"]]})
     blocks.append({"t": "suggest", "title": "给你的选题建议", "ai": True, "items": sug,
                    "note": "这是 AI 结合你的定位给的建议，拿来参考，别当结论。"})
     blocks.extend(b for b in local if b["t"] in ("videos", "note"))
@@ -2815,10 +2960,23 @@ MINE_SYSTEM = AI_GUARD + """
 要求：faq 给 3 到 8 个，n 是你估计的大概人数，examples 填对应的提问编号。回复草稿不要替他承诺做不到的事，不要留联系方式；凡是你没法从给你的材料里确认的事实（价格、额度、规则、入口、时间、功能），不要自己编，写成【待核实：要补什么】让他自己填。next 给 3 到 5 个，结合博主的定位，用「你」称呼博主。"""
 
 
-def xhs_board(_qs):
-    profile = platforms.preferred_profile()
+def xhs_comment_groups():
+    profile = platforms.preferred_profile("xiaohongshu")
     archive, snapshots = platforms.xhs_discussions(profile)
-    return audience_metrics.xhs_board(archive, snapshots, get_topics(), platforms.xhs_followups(profile), platforms.xhs_seen(profile))
+    _, groups, _ = audience_metrics.xhs_audience(archive, snapshots, get_topics(), platforms.xhs_followups(profile), platforms.xhs_seen(profile))
+    return archive, snapshots, groups
+
+
+def xhs_board(_qs):
+    profile = platforms.preferred_profile("xiaohongshu")
+    archive, snapshots = platforms.xhs_discussions(profile)
+    board = audience_metrics.xhs_board(archive, snapshots, get_topics(), platforms.xhs_followups(profile), platforms.xhs_seen(profile))
+    activity = platforms.xhs_activity(profile)
+    board.update(activity, profile=profile)
+    for row in board["works"]:
+        points = row["totals"]
+        row["grow"] = None if row.get("pending_zero") else audience_metrics.comment_growth(points, board["now"])
+    return board
 
 
 def run_mine(task):
@@ -2938,7 +3096,12 @@ def run_mine(task):
             blocks.append(no_ai_note(task))
     blocks.append({"t": "note", "text": f"本次统计覆盖 {len(works)} 条已同步评论的作品。观众画像依据评论内容和互动记录。播放和点赞可在账号数据页查看。"})
     if xhs:
-        blocks[-1]["text"] = f"已核对 {len(works)} 篇小红书笔记。观众样本已排除作者自己的评论、平台标注的 AI 回复和纯表情。"
+        coverage = audience_metrics.xhs_coverage(archive, snapshots)
+        start, end = (time.strftime("%Y-%m-%d %H:%M", time.localtime(coverage[k])) for k in ("earliest", "latest"))
+        pending = f"有 {coverage['pending_zero']} 篇目录报零待核对，沿用已保存评论。" if coverage["pending_zero"] else ""
+        blocks[-1]["text"] = (f"已核对 {len(works)} 篇小红书笔记，共 {coverage['published']} 篇已发布。"
+                              f"评论采样时间从 {start} 到 {end}，其中 {coverage['stale']} 篇已超过 24 小时。"
+                              f"{pending}观众样本已排除作者自己的评论、平台标注的 AI 回复和纯表情。")
         blocks[next(i for i, b in enumerate(blocks) if b["t"] == "bars")]["note"] = "统计观众留下的有文字内容的评论及楼中楼。"
         return "小红书 · 我的观众：" + time.strftime("%m-%d %H:%M"), "小红书:" + task.params["profile"], blocks, {}
     return AN_KINDS["mine"] + "：" + time.strftime("%m-%d %H:%M"), "账号", blocks, {}
@@ -2950,8 +3113,11 @@ AN_RUN = {"radar": run_radar, "bench": run_bench, "mine": run_mine, "pulse": run
 def api_brief(_qs):
     """首页「今日简报」：每类分析最近一份报告的要点 + 手上的待办。"""
     platform = _qs.get("platform") or "douyin"
-    out = report_history.brief(platform, platforms.preferred_profile())
-    return {"reports": out, "live": [t for t in analysis_jobs.live() if (t["params"].get("platform") or "douyin") == platform], "ai_ready": bool(deepseek.key()[0])}
+    profile = platforms.preferred_profile(platform)
+    out = report_history.brief(platform, profile)
+    live = [t for t in analysis_jobs.live() if (t["params"].get("platform") or "douyin") == platform
+            and (platform != "xiaohongshu" or t["params"].get("profile") == profile)]
+    return {"reports": out, "live": live, "ai_ready": bool(deepseek.key()[0])}
 
 
 def api_refresh(b):
@@ -2962,6 +3128,11 @@ def api_refresh(b):
         iid = str(b.get("item") or "")
         if not iid.isdigit():
             return 400, {"message": "参数不对"}
+        work = db.one("SELECT created,published_at,publication_state FROM works WHERE item_id=?", (iid,))
+        if work:
+            published, state = publication(work, douyin_catalog().get(iid, {}), time.time())
+            if state == "scheduled" or (published or 0) > time.time():
+                return 409, {"message": "作品尚未发布，请更新目录后再拉取评论。"}
         if iid not in FORCE_ITEMS:
             FORCE_ITEMS.append(iid)
             ITEM_STATUS[iid] = {"state": "queued", "ts": time.time()}
@@ -3374,7 +3545,7 @@ GET_ROUTES = {"/api/xhs/board": xhs_board, "/api/xhs/comments": platforms.xhs_co
               "/api/an/report/export": api_an_report_export, "/api/brief": api_brief, "/api/setup": api_setup,
               "/api/opencli": platforms.read, "/api/opencli/status": platforms.status,
               "/api/opencli/snapshot": platforms.snapshots}
-POST_ROUTES = {"/api/xhs/seen": platforms.mark_xhs_seen, "/api/xhs/follow": platforms.follow_xhs, "/api/xhs/sync": platforms.start_xhs_sync, "/api/xhs/reply": platforms.reply_xhs,
+POST_ROUTES = {"/api/xhs/label": platforms.label_xhs, "/api/xhs/seen": platforms.mark_xhs_seen, "/api/xhs/follow": platforms.follow_xhs, "/api/xhs/sync": platforms.start_xhs_sync, "/api/xhs/reply": platforms.reply_xhs,
                "/api/reply": api_reply, "/api/label": api_label, "/api/followup": api_followup,
                "/api/seen": api_seen, "/api/refresh": api_refresh, "/api/auth/begin": api_auth_begin,
                "/api/auth/complete": api_auth_complete, "/api/avatar/preview": api_voice_preview,
@@ -3383,7 +3554,7 @@ POST_ROUTES = {"/api/xhs/seen": platforms.mark_xhs_seen, "/api/xhs/follow": plat
                "/api/analysis/title": api_analysis_title, "/api/analysis/delete": api_analysis_delete,
                "/api/analysis/ai": api_analysis_ai, "/api/settings/ai": api_settings_ai,
                "/api/settings/ai/test": api_settings_ai_test, "/api/settings/save": api_settings_save,
-               "/api/an/estimate": api_an_estimate, "/api/an/start": api_an_start, "/api/an/cancel": api_an_cancel,
+               "/api/an/radar/candidates": api_radar_candidates, "/api/an/estimate": api_an_estimate, "/api/an/start": api_an_start, "/api/an/cancel": api_an_cancel,
                "/api/an/report/delete": api_an_report_delete, "/api/opencli/preview": api_platform_preview,
                "/api/opencli/weixin/connect": platforms.connect_weixin}
 def receive_platform_submission(stream, connection, total, content_type):

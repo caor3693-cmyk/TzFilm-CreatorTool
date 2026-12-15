@@ -48,6 +48,20 @@ class XiaohongshuWorkspace(unittest.TestCase):
                         self.assertFalse(server.api_an_reports({"kind": kind, "platform": "xiaohongshu"})["reports"])
                         self.assertIsNone(latest_brief())
                         self.assertIn(report_key, [r["key"] for r in server.api_an_reports({})["reports"]])
+                opts = {"platform":"xiaohongshu", "keywords":"考研", "n":10, "local_only":True}
+                preview = server.api_radar_candidates({"params":opts})
+                self.assertEqual([v["id"] for v in preview["items"]], ["xhs-"+key])
+                self.assertIsNotNone(server.an_params("radar", {**opts, "selected":[]})[1])
+                self.assertIsNotNone(server.an_params("radar", {**opts, "selected":["unlisted"]})[1])
+                other = "xhs-" + "123abc" * 4
+                server.research_cache.save_video({"id":other, "title":"未勾选的笔记", "link":"https://www.xiaohongshu.com/explore/"+other[4:], "likes":1}, "")
+                server.research_cache.save_search(f"小红书:{profile}:考研", 7, ["xhs-"+key,other], ended=True)
+                manual, err = server.an_params("radar", {**opts, "selected":["xhs-"+key]})
+                self.assertIsNone(err)
+                with patch.object(server, "search_videos", side_effect=AssertionError("人工筛选后又搜索")):
+                    _, _, blocks, videos = server.run_analysis_report(server.Task(-1, "radar", manual))
+                self.assertEqual(list(videos), manual["selected"])
+                self.assertTrue(any("勾选" in b.get("text", "") for b in blocks))
                 item = server.api_search({"platform": "xiaohongshu", "q": "考研", "kind": "all"})["items"][0]
                 self.assertEqual(item["likes"], 12000)
                 self.assertTrue(server.api_idea({"add": item})["ok"])

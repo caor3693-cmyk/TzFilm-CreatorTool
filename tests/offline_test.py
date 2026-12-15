@@ -1354,7 +1354,7 @@ check("const INFLIGHT = new Map();" in ajs and "INFLIGHT.get(path)" in ajs, "同
 check("function setDocTitle()" in ajs and '<a class="skip" href="#main">跳到正文</a>' in hjs and '<main id="main" tabindex="-1">' in hjs and "h1.focus({ preventScroll: true })" in ajs,
       "无障碍：标签页标题跟着页面变，换页后焦点落到页面标题，页面最前面有「跳到正文」")
 check("/【\\s*待核实/.test(text)" in ajs, "回复草稿里还带着「【待核实…】」时，发送前先拦下")
-check("const ORDER = ['页面', '评论', '动作', '动效', '作品'];" in ajs and "S.works.filter((w) => w.polled || w.label).forEach((w) => add('作品'" in ajs, "快速跳转：同一组排在一起；没名字也没拉过的作品不放进来")
+check("const ORDER = ['页面', '评论', '动作', '动效', '作品'];" in ajs and "currentWorks().filter((w) => w.polled || w.label).forEach((w) => add('作品'" in ajs and "platformViews.xhsActive() ? platformViews.boardData() : S" in ajs, "快速跳转：同一组排在一起；没名字也没拉过的作品不放进来")
 check("Claude" not in hjs + ajs + front["analysis.js"] + wjs + front["motion.js"] and "你常用的 AI 助手" in front["analysis.js"] and "工作台开着" not in ajs + wjs + front["analysis.js"],
       "文案对任何博主都成立：不提某一个具体的 AI 助手；「看板开着」只有这一种说法")
 check("function showAbout()" in ajs and "AGPL-3.0" in ajs and "https://github.com/TradingAi666/TzFilm-CreatorTool" in ajs and 'id="foot-about"' in hjs and "非抖音官方产品" in ajs,
@@ -1466,7 +1466,7 @@ console.log(JSON.stringify({
 appjs = open(os.path.join(PROJECT, "static", "app.js"), encoding="utf-8").read()
 anjs = open(os.path.join(PROJECT, "static", "analysis.js"), encoding="utf-8").read()
 check("esc(c.nick)" not in appjs and "esc(c.nick)" not in anjs and "esc(f.nick" not in appjs and "esc(s.nick" not in appjs
-      and appjs.count("nk(") + front["platforms.js"].count("nk(") >= 7 and "nk(c.nick)" in anjs and "esc(nk(r.nick))" in front["platforms.js"] and "esc(tx(r.text))" in front["platforms.js"], "页面上每一处显示评论者昵称的地方都过了打码函数")
+      and appjs.count("nk(") + front["platforms.js"].count("nk(") >= 7 and "nk(c.nick)" in anjs and "esc(nk(c.nick))" in appjs and "emo(esc(tx(c.text)))" in appjs and "xhs-comments" not in hjs, "页面上每一处显示评论者昵称的地方都过了打码函数")
 check("safeUrl(c.avatar)" not in appjs and "recAv(c.avatar)" in appjs and "avatar" not in anjs, "评论者头像都走录屏占位；评论区分析里本来就不存头像")
 check(server.api_comments({"item": "100"})["comments"][0]["nick"] and "用户·" not in json.dumps(server.api_comments({"item": "100"}), ensure_ascii=False),
       "打码只在浏览器显示层做：接口返回的还是原始昵称")

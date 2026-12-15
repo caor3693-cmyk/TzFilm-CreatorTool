@@ -8,8 +8,12 @@ const { browserFetch } = await import(new URL('../../clis/douyin/_shared/browser
 
 cli({
   site: 'tzfilm-douyin', name: 'archive', access: 'read', domain: 'creator.douyin.com',
-  strategy: Strategy.COOKIE, args: [], columns: ['items', 'pages'],
+  strategy: Strategy.COOKIE, args: [], columns: ['items', 'pages', 'owner'],
   func: async (page) => {
+    const info = await browserFetch(page, 'GET', 'https://creator.douyin.com/web/api/media/user/info/?aid=1128');
+    const user = info.user_info ?? info.user;
+    const owner = String(user?.sec_uid || user?.uid_str || user?.user_id || user?.uid || '');
+    if (!owner) throw new CommandExecutionError('未能核对抖音账号，保留上次目录。');
     const rows = new Map(), seen = new Set();
     let cursor;
     for (let pages = 1; pages <= 250; pages++) {
@@ -25,11 +29,11 @@ cli({
           : state?.is_private ? 'private' : work.public_time > Date.now() / 1000 ? 'scheduled'
           : typeof state === 'number' ? state : 'published';
         rows.set(id, { aweme_id: id, title: work.desc || '', status, duration: work.duration ?? null,
-          published_at: work.public_time || work.create_time || null, play_count: stats.play_count ?? null,
+          created_at: work.create_time || null, published_at: work.public_time || work.create_time || null, play_count: stats.play_count ?? null,
           digg_count: stats.digg_count ?? null, comment_count: stats.comment_count ?? null,
           collect_count: stats.collect_count ?? null, share_count: stats.share_count ?? null });
       }
-      if (data.has_more === false || Number(data.has_more) === 0) return [{ items: [...rows.values()], pages }];
+      if (data.has_more === false || Number(data.has_more) === 0) return [{ items: [...rows.values()], pages, owner }];
       cursor = data.max_cursor;
       if (cursor == null || seen.has(String(cursor)) || !batch.length) break;
       seen.add(String(cursor));
@@ -77,7 +81,7 @@ async function readNoteManager() {
 
 cli({
   site: 'tzfilm-xiaohongshu', name: 'archive', access: 'read', domain: 'creator.xiaohongshu.com',
-  strategy: Strategy.COOKIE, defaultWindowMode: 'foreground', args: [], columns: ['items', 'total'],
+  strategy: Strategy.COOKIE, defaultWindowMode: 'foreground', args: [], columns: ['items', 'total', 'account'],
   func: async (page) => {
     await page.goto('https://creator.xiaohongshu.com/new/note-manager');
     await ensureCollectorViewport(page);

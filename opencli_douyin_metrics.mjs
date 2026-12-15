@@ -111,12 +111,13 @@ cli({
   domain: 'creator.douyin.com',
   strategy: Strategy.COOKIE,
   args: [],
-  columns: ['nickname', 'followers', 'following', 'likes', 'works', 'avatar', 'signature'],
+  columns: ['owner', 'nickname', 'followers', 'following', 'likes', 'works', 'avatar', 'signature'],
   func: async (page) => {
     const response = await browserFetch(page, 'GET', 'https://creator.douyin.com/web/api/media/user/info/?aid=1128');
     const user = response.user_info ?? response.user;
     if (user?.follower_count == null) throw new AuthRequiredError('creator.douyin.com', 'Creator account metrics were not returned');
     return [{
+      owner: String(user.sec_uid || user.uid_str || user.user_id || user.uid || ''),
       nickname: user.nickname,
       followers: user.follower_count,
       following: user.following_count,
