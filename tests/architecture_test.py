@@ -61,6 +61,18 @@ def imports(tree):
 
 
 class ArchitectureTest(unittest.TestCase):
+    def test_documented_offline_tests_match_ci(self):
+        workflow = (ROOT / ".github/workflows/offline.yml").read_text(encoding="utf-8")
+        guide = (ROOT / "docs/architecture.md").read_text(encoding="utf-8")
+        section = guide.split("## 验证入口", 1)[1].split("\n## ", 1)[0]
+        pattern = r"\btests/[\w.-]+\.(?:py|mjs)\b"
+        expected = set(re.findall(pattern, workflow))
+        self.assertTrue(expected)
+        self.assertEqual(set(re.findall(pattern, section)), expected)
+        for script in expected:
+            self.assertTrue((ROOT / script).is_file(), script)
+
+
     def test_local_modules_are_acyclic(self):
         graph = {}
         for module, tree in MODULES.items():

@@ -15,7 +15,7 @@
 | 找选题 | 赛道雷达 | 关键词搜索、人工勾选候选作品、主题分布、差异化选题、人群提问和来源作品 |
 | 找选题 | 对标分析 | 对照 1–5 条作品的文字稿、评论和结构，生成单条拆解与横向比较 |
 | 找选题 | 大盘风向 | 按关键词篮子抽样观察大类关注度，和上一份报告比较 |
-| 找选题 | 选题库 | 搜索、收藏、备注、文字稿、单条视频评论区分析和 Markdown 导出 |
+| 找选题 | 选题库 | 抖音可选创作卡片、找参考和复盘已发布作品。两平台支持搜索、收藏、备注、文字稿、单条评论区分析和 Markdown 导出 |
 | 看自己 | 我的观众 | 观众画像、常问问题和回复草稿、商单与自选对比、下期选题。小红书可选择本机统计或附加 AI 归纳 |
 | 看自己 | 账号数据 | 抖音粉丝走势和采集状态、小红书笔记汇总、公众号草稿及授权范围内的指标 |
 | 看自己 | AI 分身 | 查看抖音 AI 分身状态和音色，按需试听 |
@@ -112,7 +112,7 @@ flowchart TD
 | 调整一件作品的评论统计 | `collect_douyin_comments`、`CommentSnapshots` 与 `video_discussion.analyze` | 采集写入快照，统计读取该快照。用户页和后台分析共享同一作品的在途采集，AI 总结与快照共同保留和裁剪 |
 | 调整选题收藏、搜索记录或全文 | `IdeaLibrary.add`、`view`、`export`、`record_search` 与 `ResearchCache.save_transcript` | 收藏写入时检查容量。列表和导出共用平台筛选；收藏读取可联结文字稿，文字稿写入归缓存模块 |
 | 修改平台按钮、页签与样式 | `static/index.html` 的侧边导航、`style.css`、`platforms.js` | HTML 给出页名和顺序，平台模块提供浏览器与当前页面平台。分析页只渲染当前选择对应的异步结果 |
-| 修改启动、后台采集或交付检查 | 根目录的两个启动脚本、`server.main`、`static/collector.html`、`.github/workflows/offline.yml` | 启动脚本拉起本机 HTTP 服务，后台采集页由 OpenCLI 专窗打开；CI 使用 Python 3.12 和 Node 24，在 Windows、Ubuntu 运行下方五个入口 |
+| 修改启动、后台采集或交付检查 | 根目录的两个启动脚本、`server.main`、`static/collector.html`、`.github/workflows/offline.yml` | 启动脚本拉起本机 HTTP 服务，后台采集页由 OpenCLI 专窗打开；CI 使用 Python 3.12 和 Node 24，在 Windows、Ubuntu 运行下方[离线检查](#验证入口) |
 
 ### 数据、配置与边界
 
@@ -145,11 +145,13 @@ flowchart TD
 
 ```sh
 node --test tests/report_views_test.mjs tests/refresh_views_test.mjs
-python3 -I tests/architecture_test.py
-python3 -I tests/repair_test.py
-python3 -I tests/xhs_research_test.py
-python3 -I tests/offline_test.py .
-python3 -I tests/demo_test.py .
+python3 -X utf8 -I tests/repair_test.py
+python3 -X utf8 -I tests/architecture_test.py
+python3 -X utf8 -I tests/creation_board_test.py
+python3 -X utf8 -I tests/work_review_test.py
+python3 -X utf8 -I tests/xhs_research_test.py
+python3 -X utf8 -I tests/offline_test.py .
+python3 -X utf8 -I tests/demo_test.py .
 ```
 
 架构测试递归扫描项目 Python 源码的显式导入，检查循环、依赖方向、平台状态键、SQLite 访问和业务表 SQL 的归属。测试还检查平台 API 的前端调用位置，以及页面脚本和 OpenCLI 适配器的 JavaScript 语法。离线测试使用模拟平台和临时数据库，覆盖旧库、编排、API、前端静态资源和回复保护。演示测试另启本机服务，核对请求隔离、模拟数据和启动行为。治理记录及未决项见 [架构治理进度](architecture-governance.md)。
